@@ -14,7 +14,9 @@ function localizeProviderShortName(prov: Pick<ProviderInfo, "shortName"> | null 
 
 function localizeAccountAlias(alias: string | null | undefined): string {
   const clean = (alias ?? "").trim();
-  return clean === "已登录账号" ? t("已登录账号") : (alias ?? "");
+  if (clean === "已登录账号") return t("已登录账号");
+  if (clean === "待登录账号") return t("待登录账号");
+  return alias ?? "";
 }
 import "./styles.css";
 import type {
@@ -14438,6 +14440,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             proxyPoolNodeId: supportsProxy ? proxyPoolNodeId ?? "" : undefined,
             proxyViaRelay,
           });
+        if (saved && currentModal.kind === "rename" && rawCookies) {
+          saved = await callCommand("import_account_cookies", {
+            providerId: currentModal.account.providerId,
+            uuid: currentModal.account.uuid,
+            rawCookies,
+          });
+        }
         if (
           saved &&
           currentModal.kind === "rename" &&

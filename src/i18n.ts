@@ -222,6 +222,7 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "仅账号管理页可以保存云端同步配置": "Only Account Manager can save cloud sync config",
   "仅账号管理页可以测试云端连接": "Only Account Manager can test cloud connection",
   "仅账号管理页可以推送云端同步": "Only Account Manager can push cloud sync",
+  "已通过 Cookie 更新账号登录态并切换至原生轻量单聊": "Session updated via cookie and switched to native lightweight chat",
 };
 
 const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[]) => string]> = [
@@ -467,6 +468,7 @@ const BACKEND_EXACT_ID: Readonly<Record<string, string>> = {
   "仅账号管理页可以保存云端同步配置": "Hanya Pengelola Akun yang bisa menyimpan konfigurasi sinkron cloud",
   "仅账号管理页可以测试云端连接": "Hanya Pengelola Akun yang bisa menguji koneksi cloud",
   "仅账号管理页可以推送云端同步": "Hanya Pengelola Akun yang bisa mendorong sinkron cloud",
+  "已通过 Cookie 更新账号登录态并切换至原生轻量单聊": "Sesi diperbarui lewat Cookie dan beralih ke mode obrolan ringan native",
 };
 
 const BACKEND_PATTERN_RULES_ID: ReadonlyArray<readonly [RegExp, (...args: string[]) => string]> = [

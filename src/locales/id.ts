@@ -1055,6 +1055,7 @@ export const indonesian = {
   "小豆": "Xiaodou",
   "小豆 · 豆包": "Xiaodou · Doubao",
   "已启用": "Diaktifkan",
+  "待登录账号": "Belum masuk",
   "已登录账号": "Akun yang sudah masuk",
   "协议已连接": "Terhubung",
   "余 {0}": "Sisa {0}",

@@ -1086,7 +1086,7 @@ mod macos_legacy_store {
   };
   use objc2_web_kit::{WKHTTPCookieStore, WKWebView};
   use std::cell::{Cell, RefCell};
-  use std::collections::HashMap;
+  use std::collections::{HashMap, HashSet};
   use std::path::{Path, PathBuf};
   use std::ptr::NonNull;
   use std::rc::Rc;
@@ -1109,11 +1109,54 @@ mod macos_legacy_store {
   thread_local! {
     static LEGACY_MACOS_STORES: RefCell<HashMap<Uuid, Weak<AnyObject>>> =
       RefCell::new(HashMap::new());
+    static SUPPRESS_OBSERVER: RefCell<HashSet<Uuid>> = RefCell::new(HashSet::new());
+  }
+
+  pub(super) fn set_observer_suppressed(uuid: Uuid, suppressed: bool) {
+    SUPPRESS_OBSERVER.with(|set| {
+      let mut guard = set.borrow_mut();
+      if suppressed {
+        guard.insert(uuid);
+      } else {
+        guard.remove(&uuid);
+      }
+    });
+  }
+
+  fn is_observer_suppressed(uuid: Uuid) -> bool {
+    SUPPRESS_OBSERVER.with(|set| set.borrow().contains(&uuid))
+  }
+
+  pub(super) fn merge_live_with_persisted(
+    persisted: Vec<PersistedLegacyCookie>,
+    live: Vec<PersistedLegacyCookie>,
+  ) -> Vec<PersistedLegacyCookie> {
+    if live.is_empty() {
+      return persisted;
+    }
+    let mut merged = persisted;
+    for incoming in live {
+      let incoming_dom = incoming.domain.to_ascii_lowercase();
+      let alt_dom = if let Some(bare) = incoming_dom.strip_prefix('.') {
+        bare.to_string()
+      } else {
+        format!(".{incoming_dom}")
+      };
+      merged.retain(|old| {
+        let old_dom = old.domain.to_ascii_lowercase();
+        !(old.name == incoming.name
+          && old.path == incoming.path
+          && (old_dom == incoming_dom || old_dom == alt_dom))
+      });
+      merged.push(incoming);
+    }
+    merged
   }
 
   static LEGACY_COOKIE_OBSERVER_ASSOC_KEY: u8 = 0;
 
   struct CookieStoreObserverIvars {
+    uuid: Uuid,
     cookie_file: PathBuf,
   }
 
@@ -1131,11 +1174,23 @@ mod macos_legacy_store {
         if cookie_store.is_null() {
           return;
         }
+        let uuid = self.ivars().uuid;
+        if is_observer_suppressed(uuid) {
+          return;
+        }
         let path = self.ivars().cookie_file.clone();
         let store: &WKHTTPCookieStore = unsafe { &*(cookie_store as *const WKHTTPCookieStore) };
         let cb = block2::RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
-          let snapshot = snapshot_ns_cookies(unsafe { cookies.as_ref() });
-          let _ = save_persisted_cookies(&path, &snapshot);
+          if is_observer_suppressed(uuid) {
+            return;
+          }
+          let live = snapshot_ns_cookies(unsafe { cookies.as_ref() });
+          if live.is_empty() {
+            return;
+          }
+          let existing = load_persisted_cookies(&path);
+          let merged = merge_live_with_persisted(existing, live);
+          let _ = save_persisted_cookies(&path, &merged);
         });
         unsafe { store.getAllCookies(&cb) };
       }
@@ -1506,10 +1561,12 @@ mod macos_legacy_store {
     let wk_weak = Weak::new(wk_any);
     let cookie_store = store.httpCookieStore();
     let cookie_store_for_obs = cookie_store.clone();
+    set_observer_suppressed(uuid, true);
     set_cookies_compat(&cookie_store, &ns_cookies, move || {
+      set_observer_suppressed(uuid, false);
       if let (Some(wk_strong), Some(mtm)) = (wk_weak.load(), MainThreadMarker::new()) {
         let allocated = mtm.alloc::<MaamCookieStoreObserver>();
-        let set = allocated.set_ivars(CookieStoreObserverIvars { cookie_file });
+        let set = allocated.set_ivars(CookieStoreObserverIvars { uuid, cookie_file });
         let observer: Retained<MaamCookieStoreObserver> = unsafe { msg_send![super(set), init] };
         unsafe {
           objc2::ffi::objc_setAssociatedObject(
@@ -1524,6 +1581,290 @@ mod macos_legacy_store {
       let _ = tx.send(Ok(()));
     });
   }
+}
+
+#[cfg(target_os = "macos")]
+pub fn build_macos_legacy_webkit_compat_init_js() -> &'static str {
+  r#"(() => {
+  try {
+    if (window.__maamLegacyWebKitCompat) return;
+    window.__maamLegacyWebKitCompat = true;
+
+    if (typeof Object.hasOwn !== 'function') {
+      Object.defineProperty(Object, 'hasOwn', {
+        configurable: true,
+        writable: true,
+        value: function(obj, prop) {
+          if (obj == null) throw new TypeError('Cannot convert undefined or null to object');
+          return Object.prototype.hasOwnProperty.call(Object(obj), prop);
+        }
+      });
+    }
+
+    const defineAt = (proto) => {
+      if (!proto || typeof proto.at === 'function') return;
+      Object.defineProperty(proto, 'at', {
+        configurable: true,
+        writable: true,
+        value: function(n) {
+          let i = Math.trunc(n) || 0;
+          if (i < 0) i += this.length;
+          if (i < 0 || i >= this.length) return undefined;
+          return this[i];
+        }
+      });
+    };
+    defineAt(Array.prototype);
+    defineAt(String.prototype);
+    if (typeof Int8Array !== 'undefined') {
+      defineAt(Object.getPrototypeOf(Int8Array.prototype));
+    }
+
+    if (typeof Array.prototype.findLast !== 'function') {
+      Object.defineProperty(Array.prototype, 'findLast', {
+        configurable: true,
+        writable: true,
+        value: function(fn, thisArg) {
+          for (let i = this.length - 1; i >= 0; i--) {
+            if (fn.call(thisArg, this[i], i, this)) return this[i];
+          }
+          return undefined;
+        }
+      });
+    }
+    if (typeof Array.prototype.findLastIndex !== 'function') {
+      Object.defineProperty(Array.prototype, 'findLastIndex', {
+        configurable: true,
+        writable: true,
+        value: function(fn, thisArg) {
+          for (let i = this.length - 1; i >= 0; i--) {
+            if (fn.call(thisArg, this[i], i, this)) return i;
+          }
+          return -1;
+        }
+      });
+    }
+    if (typeof Array.prototype.toSorted !== 'function') {
+      Object.defineProperty(Array.prototype, 'toSorted', {
+        configurable: true,
+        writable: true,
+        value: function(cmp) { return Array.prototype.slice.call(this).sort(cmp); }
+      });
+    }
+    if (typeof Array.prototype.toReversed !== 'function') {
+      Object.defineProperty(Array.prototype, 'toReversed', {
+        configurable: true,
+        writable: true,
+        value: function() { return Array.prototype.slice.call(this).reverse(); }
+      });
+    }
+    if (typeof Array.prototype.toSpliced !== 'function') {
+      Object.defineProperty(Array.prototype, 'toSpliced', {
+        configurable: true,
+        writable: true,
+        value: function(start, deleteCount, ...items) {
+          const copy = Array.prototype.slice.call(this);
+          copy.splice(start, deleteCount, ...items);
+          return copy;
+        }
+      });
+    }
+    if (typeof Array.prototype.with !== 'function') {
+      Object.defineProperty(Array.prototype, 'with', {
+        configurable: true,
+        writable: true,
+        value: function(idx, val) {
+          const copy = Array.prototype.slice.call(this);
+          let i = Math.trunc(idx) || 0;
+          if (i < 0) i += copy.length;
+          if (i < 0 || i >= copy.length) throw new RangeError('Invalid index');
+          copy[i] = val;
+          return copy;
+        }
+      });
+    }
+
+    if (typeof Promise.withResolvers !== 'function') {
+      Promise.withResolvers = function() {
+        let resolve, reject;
+        const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+        return { promise, resolve, reject };
+      };
+    }
+
+    if (typeof Object.groupBy !== 'function') {
+      Object.groupBy = function(items, cb) {
+        const out = Object.create(null);
+        let i = 0;
+        for (const item of items) {
+          const k = cb(item, i++);
+          if (!out[k]) out[k] = [];
+          out[k].push(item);
+        }
+        return out;
+      };
+    }
+
+    if (typeof window.crypto !== 'undefined' && typeof window.crypto.randomUUID !== 'function') {
+      window.crypto.randomUUID = function() {
+        const b = new Uint8Array(16);
+        window.crypto.getRandomValues(b);
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+        return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
+      };
+    }
+
+    if (typeof window.structuredClone !== 'function') {
+      window.structuredClone = function(val) {
+        if (val === undefined || val === null || typeof val !== 'object') return val;
+        if (val instanceof Date) return new Date(val.getTime());
+        if (val instanceof RegExp) return new RegExp(val.source, val.flags);
+        if (Array.isArray(val)) return val.map((x) => window.structuredClone(x));
+        if (val instanceof Map) {
+          const m = new Map();
+          val.forEach((v, k) => m.set(window.structuredClone(k), window.structuredClone(v)));
+          return m;
+        }
+        if (val instanceof Set) {
+          const s = new Set();
+          val.forEach((v) => s.add(window.structuredClone(v)));
+          return s;
+        }
+        const out = {};
+        for (const k of Object.keys(val)) out[k] = window.structuredClone(val[k]);
+        return out;
+      };
+    }
+
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout !== 'function') {
+      AbortSignal.timeout = function(ms) {
+        const ctrl = new AbortController();
+        setTimeout(() => ctrl.abort(new DOMException('TimeoutError', 'TimeoutError')), ms);
+        return ctrl.signal;
+      };
+    }
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any !== 'function') {
+      AbortSignal.any = function(signals) {
+        const ctrl = new AbortController();
+        for (const s of signals || []) {
+          if (s && s.aborted) { ctrl.abort(s.reason); return ctrl.signal; }
+          if (s) s.addEventListener('abort', () => ctrl.abort(s.reason), { once: true });
+        }
+        return ctrl.signal;
+      };
+    }
+
+    if (typeof Set !== 'undefined' && Set.prototype) {
+      if (typeof Set.prototype.union !== 'function') {
+        Set.prototype.union = function(other) {
+          const out = new Set(this);
+          for (const v of other) out.add(v);
+          return out;
+        };
+      }
+      if (typeof Set.prototype.intersection !== 'function') {
+        Set.prototype.intersection = function(other) {
+          const out = new Set();
+          for (const v of this) if (other.has(v)) out.add(v);
+          return out;
+        };
+      }
+      if (typeof Set.prototype.difference !== 'function') {
+        Set.prototype.difference = function(other) {
+          const out = new Set();
+          for (const v of this) if (!other.has(v)) out.add(v);
+          return out;
+        };
+      }
+    }
+
+    // Safari 14.0-15.3 lacks CSS @layer support (drops Tailwind v4 stylesheets completely).
+    if (typeof CSSLayerBlockRule === 'undefined') {
+      const unwrapCssLayers = (css) => {
+        if (!css || css.indexOf('@layer') === -1) return null;
+        let out = '';
+        let i = 0;
+        const len = css.length;
+        while (i < len) {
+          const idx = css.indexOf('@layer', i);
+          if (idx === -1) {
+            out += css.slice(i);
+            break;
+          }
+          out += css.slice(i, idx);
+          let j = idx + 6;
+          while (j < len && css[j] !== '{' && css[j] !== ';') j++;
+          if (j >= len) break;
+          if (css[j] === ';') {
+            i = j + 1;
+            continue;
+          }
+          let depth = 1;
+          let k = j + 1;
+          while (k < len && depth > 0) {
+            const ch = css[k];
+            if (ch === '{') depth++;
+            else if (ch === '}') depth--;
+            k++;
+          }
+          const inner = css.slice(j + 1, k - 1);
+          out += unwrapCssLayers(inner) ?? inner;
+          i = k;
+        }
+        return out;
+      };
+
+      const processed = new WeakSet();
+      const patchLink = (link) => {
+        if (!link || processed.has(link)) return;
+        const rel = (link.getAttribute && (link.getAttribute('rel') || '')).toLowerCase();
+        const href = link.href;
+        if (!rel.includes('stylesheet') || !href || !href.startsWith('http')) return;
+        processed.add(link);
+        fetch(href).then((r) => (r.ok ? r.text() : '')).then((txt) => {
+          const unwrapped = unwrapCssLayers(txt);
+          if (!unwrapped) return;
+          const style = document.createElement('style');
+          style.setAttribute('data-maam-unlayered', '1');
+          style.textContent = unwrapped;
+          (document.head || document.documentElement).appendChild(style);
+        }).catch(() => {});
+      };
+      const patchStyle = (el) => {
+        if (!el || processed.has(el) || el.getAttribute('data-maam-unlayered')) return;
+        processed.add(el);
+        const unwrapped = unwrapCssLayers(el.textContent || '');
+        if (unwrapped) el.textContent = unwrapped;
+      };
+      const scanAll = () => {
+        document.querySelectorAll('link[rel*="stylesheet"]').forEach(patchLink);
+        document.querySelectorAll('style').forEach(patchStyle);
+      };
+      const startObs = () => {
+        scanAll();
+        try {
+          new MutationObserver((muts) => {
+            for (const m of muts) {
+              for (const n of m.addedNodes || []) {
+                if (n && n.nodeType === 1) {
+                  if (n.tagName === 'LINK') patchLink(n);
+                  else if (n.tagName === 'STYLE') patchStyle(n);
+                }
+              }
+            }
+          }).observe(document.documentElement, { childList: true, subtree: true });
+        } catch (_) {}
+      };
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', startObs, { once: true });
+      } else {
+        startObs();
+      }
+    }
+  } catch (_) {}
+})();"#
 }
 
 #[cfg(target_os = "macos")]
@@ -1952,11 +2293,18 @@ pub async fn read_macos_cookies_for_url(
         if let Some(cookie_store) = unsafe { macos_legacy_store::get_live_cookie_store(uuid) } {
           let sender = RefCell::new(Some(sender));
           let callback = block2::RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
-            let snapshot = macos_legacy_store::snapshot_ns_cookies(unsafe { cookies.as_ref() });
-            if let Some(ref file) = cookie_file {
-              let _ = macos_legacy_store::save_persisted_cookies(file, &snapshot);
+            let live = macos_legacy_store::snapshot_ns_cookies(unsafe { cookies.as_ref() });
+            let existing = cookie_file
+              .as_deref()
+              .map(macos_legacy_store::load_persisted_cookies)
+              .unwrap_or_default();
+            let merged = macos_legacy_store::merge_live_with_persisted(existing, live);
+            if !merged.is_empty() {
+              if let Some(ref file) = cookie_file {
+                let _ = macos_legacy_store::save_persisted_cookies(file, &merged);
+              }
             }
-            let res = macos_legacy_store::filter_persisted_for_url(&snapshot, &host, &path);
+            let res = macos_legacy_store::filter_persisted_for_url(&merged, &host, &path);
             if let Some(sender) = sender.borrow_mut().take() {
               let _ = sender.send(Ok(res));
             }
@@ -2055,7 +2403,8 @@ pub async fn write_macos_cookies_to_store(
   let (sender, receiver) = tokio::sync::oneshot::channel();
   app
     .run_on_main_thread(move || {
-      let cookie_store = if supports_macos_14_data_store() {
+      let is_legacy = !supports_macos_14_data_store();
+      let cookie_store = if !is_legacy {
         let identifier = NSString::from_str(&uuid.to_string());
         let Some(identifier) = NSUUID::initWithUUIDString(NSUUID::alloc(), &identifier) else {
           let _ = sender.send(Err("账号资料标识无效".to_string()));
@@ -2083,6 +2432,9 @@ pub async fn write_macos_cookies_to_store(
         return;
       }
 
+      if is_legacy {
+        macos_legacy_store::set_observer_suppressed(uuid, true);
+      }
       let sender_cell = RefCell::new(Some(sender));
       let cookie_store_for_set = cookie_store.clone();
       let set_all_cb = block2::RcBlock::new(move |existing: NonNull<NSArray<NSHTTPCookie>>| {
@@ -2099,6 +2451,9 @@ pub async fn write_macos_cookies_to_store(
         let tx = sender_cell.borrow_mut().take();
         unsafe {
           macos_legacy_store::set_cookies_compat(&cookie_store_for_set, &ns_cookies, move || {
+            if is_legacy {
+              macos_legacy_store::set_observer_suppressed(uuid, false);
+            }
             if let Some(tx) = tx {
               let _ = tx.send(Ok(()));
             }
@@ -2143,11 +2498,18 @@ pub async fn read_macos_cookie_specs_for_hosts(
         if let Some(cookie_store) = unsafe { macos_legacy_store::get_live_cookie_store(uuid) } {
           let sender = RefCell::new(Some(sender));
           let callback = block2::RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
-            let snapshot = macos_legacy_store::snapshot_ns_cookies(unsafe { cookies.as_ref() });
-            if let Some(ref file) = cookie_file {
-              let _ = macos_legacy_store::save_persisted_cookies(file, &snapshot);
+            let live = macos_legacy_store::snapshot_ns_cookies(unsafe { cookies.as_ref() });
+            let existing = cookie_file
+              .as_deref()
+              .map(macos_legacy_store::load_persisted_cookies)
+              .unwrap_or_default();
+            let merged = macos_legacy_store::merge_live_with_persisted(existing, live);
+            if !merged.is_empty() {
+              if let Some(ref file) = cookie_file {
+                let _ = macos_legacy_store::save_persisted_cookies(file, &merged);
+              }
             }
-            let out = macos_legacy_store::filter_persisted_for_hosts(&snapshot, &allowed_hosts);
+            let out = macos_legacy_store::filter_persisted_for_hosts(&merged, &allowed_hosts);
             if let Some(sender) = sender.borrow_mut().take() {
               let _ = sender.send(Ok(out));
             }

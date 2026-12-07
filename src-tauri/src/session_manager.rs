@@ -6559,10 +6559,31 @@ impl SessionManager {
       #[cfg(not(desktop))]
       let _ = win_cold_summary;
 
-      if created_key.provider_id.is_xiaodou() || created_key.provider_id.is_dot() {
+      if created_key.provider_id.is_xiaodou()
+        || created_key.provider_id.is_dot()
+        || created_key.provider_id.is_muse()
+        || created_key.provider_id.is_hark()
+      {
         let _ = self
           .refresh_lightweight_account_status(app, created_key.clone(), false)
           .await;
+        #[cfg(target_os = "macos")]
+        if !platform::supports_macos_14_data_store()
+          && (created_key.provider_id.is_muse() || created_key.provider_id.is_hark())
+        {
+          let mut locked = self.inner.lock().await;
+          if let Some(acc) = locked
+            .store
+            .accounts
+            .iter_mut()
+            .find(|a| a.provider_id == created_key.provider_id && a.uuid == created_key.uuid)
+          {
+            if acc.auth_state == AuthState::Authenticated && !acc.lightweight_chat {
+              acc.lightweight_chat = true;
+              let _ = save_store_atomic(&locked.store_path, &locked.store);
+            }
+          }
+        }
       }
 
       let _ = self.switch_account_internal(app, created_key, false).await?;
@@ -8041,6 +8062,49 @@ impl SessionManager {
       }
       if provider_id.is_xiaodou() || provider_id.is_dot() {
         return self.refresh_lightweight_account_status(app, key, true).await;
+      }
+      if provider_id.is_muse() || provider_id.is_hark() {
+        let _ = self
+          .refresh_lightweight_account_status(app, key.clone(), false)
+          .await;
+        let switch_to_native = {
+          let mut locked = self.inner.lock().await;
+          let mut use_native = false;
+          if let Some(acc) = locked
+            .store
+            .accounts
+            .iter_mut()
+            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          {
+            if acc.auth_state == AuthState::Authenticated {
+              #[cfg(target_os = "macos")]
+              if !platform::supports_macos_14_data_store() && !acc.lightweight_chat {
+                acc.lightweight_chat = true;
+                let _ = save_store_atomic(&locked.store_path, &locked.store);
+              }
+              use_native = acc.lightweight_chat;
+            }
+          }
+          if use_native {
+            if let Some(entry) = locked.warm_pool.remove(&key) {
+              Self::close_warm_entry(app, entry);
+            }
+            if locked
+              .active_slot
+              .as_ref()
+              .is_some_and(|s| s.account_key == key)
+            {
+              Self::apply_desktop_layout_locked(app, &locked);
+            }
+            locked.notice = Some("已通过 Cookie 更新账号登录态并切换至原生轻量单聊".to_string());
+            let snap = Self::snapshot_from_locked(&locked);
+            drop(locked);
+            self.emit_snapshot(app, &snap);
+            return Ok(snap);
+          }
+          false
+        };
+        let _ = switch_to_native;
       }
 
       if was_active || was_warm {
@@ -10524,11 +10588,15 @@ impl SessionManager {
       #[cfg(target_os = "macos")]
       {
         if platform::supports_macos_14_data_store() {
-          builder = builder.data_store_identifier(*parsed_uuid.as_bytes());
+          builder = builder
+            .data_store_identifier(*parsed_uuid.as_bytes())
+            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
         } else {
-          builder = builder.incognito(true);
+          builder = builder
+            .incognito(true)
+            .initialization_script(platform::build_macos_legacy_webkit_compat_init_js())
+            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Safari/605.1.15");
         }
-        builder = builder.user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
       }
 
       #[cfg(not(target_os = "macos"))]
@@ -11403,7 +11471,7 @@ impl SessionManager {
               key.clone(),
               0,
               None,
-              None,
+              Some("已登录账号".to_string()),
               None,
               st.quota_text,
               st.quota_percent,
@@ -11672,8 +11740,31 @@ impl SessionManager {
       return self.switch_account_internal(app, key, true).await;
     }
     if enabled && !is_authed {
-      let _ = self.refresh_lightweight_account_status(app, key, false).await;
-      return Ok(self.get_snapshot().await);
+      let _ = self
+        .refresh_lightweight_account_status(app, key.clone(), false)
+        .await;
+      let snap = {
+        let mut locked = self.inner.lock().await;
+        let now_authed = locked.store.accounts.iter().any(|a| {
+          a.provider_id == key.provider_id
+            && a.uuid == key.uuid
+            && a.auth_state == AuthState::Authenticated
+        });
+        #[cfg(desktop)]
+        if now_authed {
+          if let Some(entry) = locked.warm_pool.remove(&key) {
+            Self::close_warm_entry(app, entry);
+          }
+          if is_active {
+            Self::apply_desktop_layout_locked(app, &locked);
+          }
+        }
+        #[cfg(not(desktop))]
+        let _ = now_authed;
+        Self::snapshot_from_locked(&locked)
+      };
+      self.emit_snapshot(app, &snap);
+      return Ok(snap);
     }
     Ok(snap)
   }
@@ -17331,6 +17422,11 @@ impl SessionManager {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    if !platform::supports_macos_14_data_store() {
+      builder = builder.initialization_script(platform::build_macos_legacy_webkit_compat_init_js());
+    }
+
     let timezone_js = timezone.map(platform::build_timezone_override_init_js);
     #[cfg(not(windows))]
     if let Some(ref tz_script) = timezone_js {
@@ -17456,6 +17552,14 @@ impl SessionManager {
       .initialization_script(LOGIN_CAPTURE_INIT_JS);
       let popup_builder = if let Some(ref tz_script) = popup_tz_js {
         popup_builder.initialization_script(tz_script)
+      } else {
+        popup_builder
+      };
+      #[cfg(target_os = "macos")]
+      let popup_builder = if !platform::supports_macos_14_data_store() {
+        popup_builder
+          .initialization_script(platform::build_macos_legacy_webkit_compat_init_js())
+          .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Safari/605.1.15")
       } else {
         popup_builder
       };
@@ -17597,11 +17701,14 @@ impl SessionManager {
     {
       let _ = profile_dir;
       if platform::supports_macos_14_data_store() {
-        builder = builder.data_store_identifier(*parsed_uuid.as_bytes());
+        builder = builder
+          .data_store_identifier(*parsed_uuid.as_bytes())
+          .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
       } else {
-        builder = builder.incognito(true);
+        builder = builder
+          .incognito(true)
+          .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Safari/605.1.15");
       }
-      builder = builder.user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -19319,11 +19426,14 @@ impl SessionManager {
     {
       let _ = &proxy;
       if platform::supports_macos_14_data_store() {
-        builder = builder.data_store_identifier(*parsed_uuid.as_bytes());
+        builder = builder
+          .data_store_identifier(*parsed_uuid.as_bytes())
+          .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
       } else {
-        builder = builder.incognito(true);
+        builder = builder
+          .incognito(true)
+          .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Safari/605.1.15");
       }
-      builder = builder.user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
     }
     #[cfg(not(target_os = "macos"))]
     {
