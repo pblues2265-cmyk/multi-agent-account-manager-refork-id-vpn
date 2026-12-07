@@ -7,13 +7,16 @@ const LANGUAGE_STORAGE_KEY = "maam_language";
 const translations: Readonly<Record<string, string>> = english;
 const translationsId: Readonly<Record<string, string>> = indonesian;
 
+function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
 function loadLanguage(): AppLanguage {
   try {
     const saved = localStorage.getItem(LANGUAGE_STORAGE_KEY);
     if (saved === "zh-CN" || saved === "en" || saved === "id") return saved;
   } catch {
   }
-  if (/^zh(?:-|$)/i.test(navigator.language)) return "zh-CN";
   if (/^id(?:-|$)/i.test(navigator.language)) return "id";
   return "en";
 }
@@ -61,8 +64,8 @@ function interpolate(message: string, values: MessageValue[]): string {
 }
 
 function localized(source: string): string | undefined {
-  if (language === "en") return Object.hasOwn(translations, source) ? translations[source] : undefined;
-  if (language === "id") return Object.hasOwn(translationsId, source) ? translationsId[source] : undefined;
+  if (language === "en") return hasOwn(translations, source) ? translations[source] : undefined;
+  if (language === "id") return hasOwn(translationsId, source) ? translationsId[source] : undefined;
   return undefined;
 }
 
@@ -561,11 +564,11 @@ export function tBackend(source: string): string {
   }
   const trimmed = source.trim();
   const dict = language === "id" ? translationsId : translations;
-  if (Object.hasOwn(dict, trimmed)) {
+  if (hasOwn(dict, trimmed)) {
     return dict[trimmed];
   }
   const exact = language === "id" ? BACKEND_EXACT_ID : BACKEND_EXACT_EN;
-  if (Object.hasOwn(exact, trimmed)) {
+  if (hasOwn(exact, trimmed)) {
     return exact[trimmed];
   }
   const rules = language === "id" ? BACKEND_PATTERN_RULES_ID : BACKEND_PATTERN_RULES;

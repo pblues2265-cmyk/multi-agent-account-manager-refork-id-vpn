@@ -4,6 +4,10 @@ const host = process.env.TAURI_DEV_HOST;
 
 export default defineConfig({
   clearScreen: false,
+  build: {
+    target: "safari14",
+    cssTarget: "safari14",
+  },
   server: {
     port: 1420,
     strictPort: true,

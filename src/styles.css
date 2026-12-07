@@ -619,7 +619,10 @@ body,
 
 .avatar-spinner {
   position: absolute;
-  inset: -2px;
+  top: -2px;
+  right: -2px;
+  bottom: -2px;
+  left: -2px;
   border-radius: 10px;
   border: 2px solid rgba(0, 100, 224, 0.15);
   border-top-color: var(--primary);
@@ -1329,7 +1332,10 @@ body,
 
 .inline-modal {
   position: absolute;
-  inset: 56px 0 0 0;
+  top: 56px;
+  right: 0;
+  bottom: 0;
+  left: 0;
   background: rgba(255, 255, 255, 0.84);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
@@ -1494,7 +1500,10 @@ body,
 
 .stage-orbit-ring {
   position: absolute;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   border-radius: 21px;
   border: 2.5px solid rgba(0, 100, 224, 0.13);
   border-top-color: var(--primary);
@@ -1920,7 +1929,10 @@ body,
 .update-dot::after {
   content: "";
   position: absolute;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   border-radius: 999px;
   background: #ef4444;
   animation: maam-update-pulse 2.2s ease-out infinite;
@@ -2814,7 +2826,10 @@ body,
 
 .xiaodou-qr-mask {
   position: absolute;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   background: rgba(255, 255, 255, 0.92);
   color: #0f172a;
   display: flex;
@@ -6043,7 +6058,10 @@ body,
 
 .mobile-quick-backdrop {
   position: fixed;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   z-index: 40;
   background: transparent;
 }
@@ -6898,7 +6916,10 @@ body,
 
 .wx-plus-backdrop {
   position: absolute;
-  inset: 52px 0 0 0;
+  top: 52px;
+  right: 0;
+  bottom: 0;
+  left: 0;
   z-index: 19;
   background: transparent;
 }
@@ -8890,7 +8911,10 @@ body,
 
 .wx-desktop > .inline-modal {
   position: fixed;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   z-index: 90;
   display: flex;
   align-items: center;

@@ -17,10 +17,10 @@
   },
   "bundle": {
     "active": true,
-    "shortDescription": "AI 助手账号切换器",
+    "shortDescription": "Muse Talk · Multi-Agent AI Account Manager",
     "targets": ["dmg", "nsis"],
     "macOS": {
-      "minimumSystemVersion": "14.0"
+      "minimumSystemVersion": "11.0"
     },
     "windows": {
       "nsis": {

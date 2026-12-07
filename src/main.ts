@@ -79,11 +79,16 @@ type AccountDraft = {
 const TIMEZONE_PRESETS: Array<{ label: string; value: string }> = [
   { label: "跟随系统", value: "" },
   { label: "纽约", value: "America/New_York" },
+  { label: "芝加哥", value: "America/Chicago" },
   { label: "洛杉矶", value: "America/Los_Angeles" },
-  { label: "伦敦", value: "Europe/London" },
+  { label: "多伦多", value: "America/Toronto" },
+  { label: "温哥华", value: "America/Vancouver" },
   { label: "东京", value: "Asia/Tokyo" },
+  { label: "雅加达", value: "Asia/Jakarta" },
   { label: "新加坡", value: "Asia/Singapore" },
-  { label: "上海", value: "Asia/Shanghai" },
+  { label: "伦敦", value: "Europe/London" },
+  { label: "柏林", value: "Europe/Berlin" },
+  { label: "悉尼", value: "Australia/Sydney" },
   { label: "UTC", value: "UTC" },
 ];
 

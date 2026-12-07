@@ -1,0 +1,232 @@
+name: Build Muse Talk macOS 11 Big Sur (Intel x86_64) DMG
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag name
+        type: string
+        default: v0.5.1-macos11-bigsur
+        required: true
+      publish_release:
+        description: Publish GitHub Release with direct DMG download link
+        type: boolean
+        default: true
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-bigsur:
+    name: Muse Talk macOS 11 Big Sur (Intel x86_64)
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Fetch sing-box sidecar (x86_64-apple-darwin)
+        run: node scripts/fetch-sing-box.mjs --targets x86_64-apple-darwin
+
+      - name: Build Tauri macOS Intel x86_64 app bundle
+        run: npm run tauri -- build --target x86_64-apple-darwin --bundles app --config src-tauri/tauri.desktop.conf.json --ci
+
+      - name: Verify macOS 11 Big Sur (x86_64) binary compatibility
+        run: |
+          set -euo pipefail
+          macos_dir="src-tauri/target/x86_64-apple-darwin/release/bundle/macos"
+          app_path=$(find "$macos_dir" -maxdepth 1 -name '*.app' -type d | head -n 1)
+          if [ -z "$app_path" ]; then
+            echo "macOS .app bundle not found" >&2
+            exit 1
+          fi
+          echo "Found app bundle: $app_path"
+
+          min_sys=$(plutil -extract LSMinimumSystemVersion raw "$app_path/Contents/Info.plist")
+          echo "LSMinimumSystemVersion: $min_sys"
+          if [ "$min_sys" != "11.0" ]; then
+            echo "Expected LSMinimumSystemVersion=11.0, got $min_sys" >&2
+            exit 1
+          fi
+
+          main_exe=$(plutil -extract CFBundleExecutable raw "$app_path/Contents/Info.plist")
+          main_bin="$app_path/Contents/MacOS/$main_exe"
+          echo "Main executable: $main_bin"
+          file "$main_bin"
+          if ! file "$main_bin" | grep -q "x86_64"; then
+            echo "Main binary is not x86_64!" >&2
+            exit 1
+          fi
+
+          echo "=== Main binary Mach-O version load commands ==="
+          otool -l "$main_bin" | grep -A 4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX' || true
+
+          if [ -f "$app_path/Contents/MacOS/sing-box" ]; then
+            echo "=== sing-box sidecar info ==="
+            file "$app_path/Contents/MacOS/sing-box"
+            otool -l "$app_path/Contents/MacOS/sing-box" | grep -A 4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX' || true
+          fi
+
+          echo "=== Checking for forbidden hard-linked macOS 14+ symbols ==="
+          if nm -u "$main_bin" | grep -E 'nw_proxy_config_create_http_connect|nw_proxy_config_set_failover_allowed'; then
+            echo "ERROR: Found hard-linked macOS 14+ Network.framework symbols!" >&2
+            exit 1
+          fi
+          echo "Verification passed: clean x86_64 macOS 11.0 binary with zero hard-linked macOS 14+ symbols."
+
+      - name: Sign app bundle and pack HFS+ DMG for macOS 11 Big Sur
+        run: |
+          set -euo pipefail
+          macos_dir="src-tauri/target/x86_64-apple-darwin/release/bundle/macos"
+          dmg_dir="src-tauri/target/x86_64-apple-darwin/release/bundle/dmg"
+          app_path=$(find "$macos_dir" -maxdepth 1 -name '*.app' -type d | head -n 1)
+          app_name=$(basename "$app_path")
+          cfg_version=$(jq -r '.version' src-tauri/tauri.conf.json)
+
+          if [ -f "$app_path/Contents/MacOS/sing-box" ]; then
+            chmod +x "$app_path/Contents/MacOS/sing-box"
+            codesign --force --sign - "$app_path/Contents/MacOS/sing-box"
+          fi
+          codesign --force --deep --sign - "$app_path"
+          codesign --verify --deep --strict "$app_path"
+
+          tar_name="Muse-Talk-v${cfg_version}-macos11-x86_64.app.tar.gz"
+          dmg_name="Muse-Talk-v${cfg_version}-macos11-x86_64.dmg"
+
+          COPYFILE_DISABLE=1 tar -czf "$macos_dir/$tar_name" -C "$macos_dir" "$app_name"
+
+          dmg_stage="$RUNNER_TEMP/dmg-stage"
+          rm -rf "$dmg_stage" "$dmg_dir"
+          mkdir -p "$dmg_stage" "$dmg_dir"
+          cp -R "$app_path" "$dmg_stage/$app_name"
+          ln -s /Applications "$dmg_stage/Applications"
+          touch "$dmg_stage/.metadata_never_index"
+
+          dmg_out="$dmg_dir/$dmg_name"
+          ok=0
+          for attempt in 1 2 3 4 5; do
+            if hdiutil create -volname "Muse Talk" -srcfolder "$dmg_stage" -ov -fs HFS+ -format UDZO "$dmg_out"; then
+              ok=1
+              break
+            fi
+            echo "hdiutil create failed on attempt $attempt, retrying..." >&2
+            sleep 5
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "Failed to create macOS DMG after 5 attempts" >&2
+            exit 1
+          fi
+
+          dmg_sha=$(shasum -a 256 "$dmg_out" | awk '{print $1}')
+          tar_sha=$(shasum -a 256 "$macos_dir/$tar_name" | awk '{print $1}')
+          tar_size=$(stat -f%z "$macos_dir/$tar_name")
+          printf '%s  %s\n' "$dmg_sha" "$dmg_name" > "$dmg_dir/${dmg_name}.sha256"
+
+          tag="${{ inputs.release_tag }}"
+          base_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}"
+          pub_date=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+          jq -n \
+            --arg version "$cfg_version" \
+            --arg notes "Muse Talk macOS 11 Big Sur (Intel x86_64) build with Bahasa Indonesia/English UI, WireGuard/VPN proxy import, and USA/Canada/Japan/Indonesia timezone presets" \
+            --arg pub_date "$pub_date" \
+            --arg release_page_url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}" \
+            --arg mac_url "${base_url}/${tar_name}" \
+            --arg mac_sha "$tar_sha" \
+            --arg mac_filename "$tar_name" \
+            --argjson mac_size "$tar_size" \
+            '{
+              version: $version,
+              notes: $notes,
+              pub_date: $pub_date,
+              release_page_url: $release_page_url,
+              platforms: {
+                macos: {
+                  url: $mac_url,
+                  sha256: $mac_sha,
+                  filename: $mac_filename,
+                  size: $mac_size
+                }
+              }
+            }' > "$dmg_dir/latest.json"
+
+          echo "DMG_PATH=$dmg_out" >> "$GITHUB_ENV"
+          echo "DMG_SHA_PATH=$dmg_dir/${dmg_name}.sha256" >> "$GITHUB_ENV"
+          echo "TAR_PATH=$macos_dir/$tar_name" >> "$GITHUB_ENV"
+          echo "LATEST_JSON_PATH=$dmg_dir/latest.json" >> "$GITHUB_ENV"
+          echo "DMG_NAME=$dmg_name" >> "$GITHUB_ENV"
+          echo "DMG_SHA=$dmg_sha" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: muse-talk-macos11-bigsur-x86_64-dmg
+          path: |
+            ${{ env.DMG_PATH }}
+            ${{ env.DMG_SHA_PATH }}
+            ${{ env.TAR_PATH }}
+            ${{ env.LATEST_JSON_PATH }}
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.release_tag }}"
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          cat > "$notes_file" <<EOF
+          ## Muse Talk — macOS 11 Big Sur (Intel x86_64, Bahasa Indonesia & English + VPN/WireGuard)
+
+          Patched build of \`sam666-byte/multi-agent-account-manager-refork-id-vpn\` for **macOS 11 Big Sur (Intel x86_64, MacBook Pro 2013)**.
+
+          ### Highlights
+          - \`LSMinimumSystemVersion\` lowered to **11.0** and compiled natively on Intel \`x86_64-apple-darwin\` with \`MACOSX_DEPLOYMENT_TARGET=11.0\`
+          - Full macOS 11–13 compatibility layer for macOS 14-only WebKit/Network APIs (\`dataStoreForIdentifier:\`, \`removeDataStoreForIdentifier:\`, \`setProxyConfigurations:\`, \`setCookies:completionHandler:\`, \`nw_proxy_config_*\`) with isolated non-persistent WebKit stores & per-account on-disk cookie persistence
+          - Safari 14 / Big Sur WKWebView frontend compatibility (\`safari14\` Vite target, \`Object.hasOwn\` and CSS \`inset\` fixes)
+          - Full **Bahasa Indonesia & English** UI (no Chinese default), **WireGuard \`.conf\` & VPN/Proxy** support, plus expanded per-account timezone quick presets (**USA, Canada, Japan, Indonesia, Singapore, UK, Germany, Australia, UTC**)
+
+          ### Installation on macOS 11 Big Sur
+          1. Download **\`${DMG_NAME}\`** below and open it.
+          2. Drag **Muse Talk** into **Applications**.
+          3. On first launch, right-click **Muse Talk.app** → **Open** (or run \`xattr -cr "/Applications/Muse Talk.app"\` in Terminal).
+
+          **SHA-256:** \`${DMG_SHA}\`
+          EOF
+
+          files=(
+            "$DMG_PATH"
+            "$DMG_SHA_PATH"
+            "$TAR_PATH"
+            "$LATEST_JSON_PATH"
+          )
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber
+            gh release edit "$tag" --title "Muse Talk ${tag} (macOS 11 Big Sur Intel x86_64)" --notes-file "$notes_file"
+          else
+            gh release create "$tag" "${files[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "Muse Talk ${tag} (macOS 11 Big Sur Intel x86_64)" \
+              --notes-file "$notes_file"
+          fi

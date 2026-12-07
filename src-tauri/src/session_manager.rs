@@ -10523,10 +10523,12 @@ impl SessionManager {
 
       #[cfg(target_os = "macos")]
       {
-        let _ = &profile_dir;
-        builder = builder
-          .data_store_identifier(*parsed_uuid.as_bytes())
-          .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
+        if platform::supports_macos_14_data_store() {
+          builder = builder.data_store_identifier(*parsed_uuid.as_bytes());
+        } else {
+          builder = builder.incognito(true);
+        }
+        builder = builder.user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
       }
 
       #[cfg(not(target_os = "macos"))]
@@ -10553,6 +10555,9 @@ impl SessionManager {
 
       #[cfg(target_os = "macos")]
       if let Some(wv) = app.get_webview(&label) {
+        if !platform::supports_macos_14_data_store() {
+          let _ = platform::bind_legacy_macos_webview(&wv, parsed_uuid, &profile_dir).await;
+        }
         let _ = platform::configure_desktop_proxy(&wv, proxy_url.clone()).await;
       }
 
@@ -17591,9 +17596,12 @@ impl SessionManager {
     #[cfg(target_os = "macos")]
     {
       let _ = profile_dir;
-      builder = builder
-        .data_store_identifier(*parsed_uuid.as_bytes())
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
+      if platform::supports_macos_14_data_store() {
+        builder = builder.data_store_identifier(*parsed_uuid.as_bytes());
+      } else {
+        builder = builder.incognito(true);
+      }
+      builder = builder.user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -19310,9 +19318,12 @@ impl SessionManager {
     #[cfg(target_os = "macos")]
     {
       let _ = &proxy;
-      builder = builder
-        .data_store_identifier(*parsed_uuid.as_bytes())
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
+      if platform::supports_macos_14_data_store() {
+        builder = builder.data_store_identifier(*parsed_uuid.as_bytes());
+      } else {
+        builder = builder.incognito(true);
+      }
+      builder = builder.user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
     }
     #[cfg(not(target_os = "macos"))]
     {

@@ -710,18 +710,44 @@ pub async fn on_windows_navigation_completed(
 }
 
 #[cfg(target_os = "macos")]
+pub fn supports_macos_14_data_store() -> bool {
+  use objc2::runtime::Bool;
+  use objc2::{msg_send, sel, ClassType};
+  use objc2_web_kit::WKWebsiteDataStore;
+
+  static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+  *SUPPORTED.get_or_init(|| unsafe {
+    let cls = WKWebsiteDataStore::class();
+    let responds_create: Bool =
+      msg_send![cls, respondsToSelector: sel!(dataStoreForIdentifier:)];
+    let responds_remove: Bool =
+      msg_send![cls, respondsToSelector: sel!(removeDataStoreForIdentifier:completionHandler:)];
+    responds_create.as_bool() && responds_remove.as_bool()
+  })
+}
+
+#[cfg(target_os = "macos")]
 unsafe fn apply_macos_proxy_to_wkwebview(
   view: &objc2_web_kit::WKWebView,
   proxy_url: Option<&url::Url>,
 ) -> Result<(), String> {
+  use objc2::runtime::Bool;
+  use objc2::{msg_send, sel};
   use objc2_foundation::NSArray;
 
   let store = view.configuration().websiteDataStore();
+  let responds: Bool = msg_send![&*store, respondsToSelector: sel!(setProxyConfigurations:)];
+  if !responds.as_bool() {
+    if proxy_url.is_some() {
+      eprintln!("[macos-legacy] WKWebsiteDataStore.setProxyConfigurations unavailable on macOS < 14; skipping per-webview proxy");
+    }
+    return Ok(());
+  }
   let configurations = proxy_url
     .map(create_http_connect_proxy)
     .transpose()?
     .map(|proxy| NSArray::arrayWithObject(&*proxy));
-  let _: () = objc2::msg_send![&*store, setProxyConfigurations: configurations.as_deref()];
+  let _: () = msg_send![&*store, setProxyConfigurations: configurations.as_deref()];
   Ok(())
 }
 
@@ -993,17 +1019,20 @@ fn create_http_connect_proxy(
 ) -> Result<objc2::rc::Retained<objc2_foundation::NSObject>, String> {
   use objc2::rc::Retained;
   use objc2_foundation::NSObject;
-  use std::ffi::{c_char, CString};
+  use std::ffi::{c_char, c_int, c_void, CString};
 
-  #[link(name = "Network", kind = "framework")]
+  const RTLD_LAZY: c_int = 1;
   unsafe extern "C" {
-    fn nw_endpoint_create_host(host: *const c_char, port: *const c_char) -> *mut NSObject;
-    fn nw_proxy_config_create_http_connect(
-      endpoint: *const NSObject,
-      tls_options: *const NSObject,
-    ) -> *mut NSObject;
-    fn nw_proxy_config_set_failover_allowed(proxy: *const NSObject, allowed: bool);
+    fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
   }
+
+  type NwEndpointCreateHost =
+    unsafe extern "C" fn(host: *const c_char, port: *const c_char) -> *mut NSObject;
+  type NwProxyConfigCreateHttpConnect =
+    unsafe extern "C" fn(endpoint: *const NSObject, tls_options: *const NSObject) -> *mut NSObject;
+  type NwProxyConfigSetFailoverAllowed =
+    unsafe extern "C" fn(proxy: *const NSObject, allowed: bool);
 
   let host = url.host_str().ok_or_else(|| "缺少代理主机".to_string())?;
   let port = url
@@ -1012,6 +1041,25 @@ fn create_http_connect_proxy(
   let host = CString::new(host.trim_matches(['[', ']'])).map_err(|_| "代理主机无效".to_string())?;
   let port = CString::new(port.to_string()).map_err(|_| "代理端口无效".to_string())?;
   unsafe {
+    let handle = dlopen(
+      c"/System/Library/Frameworks/Network.framework/Network".as_ptr(),
+      RTLD_LAZY,
+    );
+    if handle.is_null() {
+      return Err("Network.framework unavailable on this macOS version".to_string());
+    }
+    let sym_endpoint = dlsym(handle, c"nw_endpoint_create_host".as_ptr());
+    let sym_proxy = dlsym(handle, c"nw_proxy_config_create_http_connect".as_ptr());
+    let sym_failover = dlsym(handle, c"nw_proxy_config_set_failover_allowed".as_ptr());
+    if sym_endpoint.is_null() || sym_proxy.is_null() || sym_failover.is_null() {
+      return Err("Per-webview proxy configuration requires macOS 14+".to_string());
+    }
+    let nw_endpoint_create_host: NwEndpointCreateHost = std::mem::transmute(sym_endpoint);
+    let nw_proxy_config_create_http_connect: NwProxyConfigCreateHttpConnect =
+      std::mem::transmute(sym_proxy);
+    let nw_proxy_config_set_failover_allowed: NwProxyConfigSetFailoverAllowed =
+      std::mem::transmute(sym_failover);
+
     let endpoint = Retained::from_raw(nw_endpoint_create_host(host.as_ptr(), port.as_ptr()))
       .ok_or_else(|| "无法创建代理端点".to_string())?;
     let proxy = Retained::from_raw(nw_proxy_config_create_http_connect(&*endpoint, std::ptr::null()))
@@ -1019,6 +1067,484 @@ fn create_http_connect_proxy(
     nw_proxy_config_set_failover_allowed(&*proxy, false);
     Ok(proxy)
   }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_legacy_store {
+  use super::{
+    summarize_cookie_expiry, unix_secs_f64_to_ms, CookieExpirySummary, CookieMeta,
+    ImportedCookieSpec, SESSION_COOKIE_FALLBACK_MAX_AGE_SECS,
+  };
+  use objc2::rc::{Retained, Weak};
+  use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol};
+  use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+  use objc2_foundation::{
+    ns_string, NSArray, NSDate, NSHTTPCookie, NSHTTPCookieDomain, NSHTTPCookieExpires,
+    NSHTTPCookieName, NSHTTPCookiePath, NSHTTPCookiePropertyKey, NSHTTPCookieSameSiteLax,
+    NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteStrict, NSHTTPCookieSecure, NSHTTPCookieValue,
+    NSMutableDictionary, NSString,
+  };
+  use objc2_web_kit::{WKHTTPCookieStore, WKWebView};
+  use std::cell::{Cell, RefCell};
+  use std::collections::HashMap;
+  use std::path::{Path, PathBuf};
+  use std::ptr::NonNull;
+  use std::rc::Rc;
+  use uuid::Uuid;
+
+  #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+  #[serde(rename_all = "camelCase")]
+  pub(super) struct PersistedLegacyCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: Option<String>,
+    pub expires_at_ms: Option<u64>,
+    pub session_only: bool,
+  }
+
+  thread_local! {
+    static LEGACY_MACOS_STORES: RefCell<HashMap<Uuid, Weak<AnyObject>>> =
+      RefCell::new(HashMap::new());
+  }
+
+  static LEGACY_COOKIE_OBSERVER_ASSOC_KEY: u8 = 0;
+
+  struct CookieStoreObserverIvars {
+    cookie_file: PathBuf,
+  }
+
+  define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = CookieStoreObserverIvars]
+    struct MaamCookieStoreObserver;
+
+    unsafe impl NSObjectProtocol for MaamCookieStoreObserver {}
+
+    impl MaamCookieStoreObserver {
+      #[unsafe(method(cookiesDidChangeInCookieStore:))]
+      fn cookies_did_change(&self, cookie_store: *mut AnyObject) {
+        if cookie_store.is_null() {
+          return;
+        }
+        let path = self.ivars().cookie_file.clone();
+        let store: &WKHTTPCookieStore = unsafe { &*(cookie_store as *const WKHTTPCookieStore) };
+        let cb = block2::RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
+          let snapshot = snapshot_ns_cookies(unsafe { cookies.as_ref() });
+          let _ = save_persisted_cookies(&path, &snapshot);
+        });
+        unsafe { store.getAllCookies(&cb) };
+      }
+    }
+  );
+
+  pub(super) fn cookie_file_for_dir(profile_dir: &Path) -> PathBuf {
+    profile_dir.join("cookies.json")
+  }
+
+  pub(super) fn cookie_file_for_app(app: &tauri::AppHandle, uuid: Uuid) -> Option<PathBuf> {
+    use tauri::Manager;
+    app
+      .path()
+      .app_data_dir()
+      .ok()
+      .map(|dir| dir.join("profiles").join(uuid.hyphenated().to_string()).join("cookies.json"))
+  }
+
+  pub(super) fn load_persisted_cookies(path: &Path) -> Vec<PersistedLegacyCookie> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+      return Vec::new();
+    };
+    let Ok(list) = serde_json::from_str::<Vec<PersistedLegacyCookie>>(&raw) else {
+      return Vec::new();
+    };
+    let now_ms = crate::storage::now_ms();
+    list
+      .into_iter()
+      .filter(|c| !c.name.is_empty() && c.expires_at_ms.is_none_or(|exp| exp > now_ms))
+      .collect()
+  }
+
+  pub(super) fn save_persisted_cookies(
+    path: &Path,
+    cookies: &[PersistedLegacyCookie],
+  ) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+      std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create profile dir: {e}"))?;
+    }
+    let json =
+      serde_json::to_string(cookies).map_err(|e| format!("Failed to serialize cookies: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json).map_err(|e| format!("Failed to write cookie store: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("Failed to commit cookie store: {e}"))
+  }
+
+  pub(super) fn snapshot_ns_cookies(cookies: &NSArray<NSHTTPCookie>) -> Vec<PersistedLegacyCookie> {
+    let now_ms = crate::storage::now_ms();
+    let mut out = Vec::new();
+    for cookie in cookies.to_vec() {
+      let expires_at_ms = cookie
+        .expiresDate()
+        .and_then(|date| unix_secs_f64_to_ms(date.timeIntervalSince1970()));
+      let expired = expires_at_ms.is_some_and(|exp| exp <= now_ms)
+        || cookie.expiresDate().is_some_and(|date| date.timeIntervalSinceNow() <= 0.0);
+      if expired {
+        continue;
+      }
+      let name = cookie.name().to_string();
+      if name.is_empty() {
+        continue;
+      }
+      let value = cookie.value().to_string();
+      let domain = cookie.domain().to_string();
+      let path = cookie.path().to_string();
+      let same_site = cookie.sameSitePolicy().and_then(|policy| {
+        match policy.to_string().to_ascii_lowercase().as_str() {
+          "lax" => Some("lax".to_string()),
+          "strict" => Some("strict".to_string()),
+          _ => None,
+        }
+      });
+      out.push(PersistedLegacyCookie {
+        name,
+        value,
+        domain,
+        path: if path.is_empty() { "/".to_string() } else { path },
+        secure: cookie.isSecure(),
+        http_only: cookie.isHTTPOnly(),
+        same_site,
+        expires_at_ms,
+        session_only: cookie.isSessionOnly(),
+      });
+    }
+    out
+  }
+
+  pub(super) fn build_ns_cookies(
+    specs: &[ImportedCookieSpec],
+  ) -> (Vec<Retained<NSHTTPCookie>>, Vec<(String, String)>) {
+    let mut ns_cookies = Vec::with_capacity(specs.len());
+    let mut replace_conflicts: Vec<(String, String)> = Vec::new();
+    for spec in specs {
+      let name = NSString::from_str(&spec.name);
+      let value = NSString::from_str(&spec.value);
+      let path = NSString::from_str(&spec.path);
+      let domain = NSString::from_str(&spec.domain);
+      if let Some(bare) = spec.domain.strip_prefix('.') {
+        replace_conflicts.push((spec.name.clone(), bare.to_ascii_lowercase()));
+      } else {
+        replace_conflicts.push((spec.name.clone(), format!(".{}", spec.domain.to_ascii_lowercase())));
+      }
+
+      let props: Retained<NSMutableDictionary<NSHTTPCookiePropertyKey, AnyObject>> = unsafe {
+        NSMutableDictionary::from_slices(
+          &[
+            NSHTTPCookieName,
+            NSHTTPCookieValue,
+            NSHTTPCookiePath,
+            NSHTTPCookieDomain,
+          ],
+          &[&*name, &*value, &*path, &*domain],
+        )
+      };
+      let ttl = spec
+        .max_age_secs
+        .unwrap_or(SESSION_COOKIE_FALLBACK_MAX_AGE_SECS)
+        .clamp(60, 365 * 86_400);
+      let expires_date = NSDate::dateWithTimeIntervalSinceNow(ttl as f64);
+      unsafe {
+        props.insert(NSHTTPCookieExpires, &*expires_date);
+        if spec.secure {
+          props.insert(NSHTTPCookieSecure, ns_string!("TRUE"));
+        }
+        if spec.http_only {
+          props.insert(ns_string!("HttpOnly"), ns_string!("TRUE"));
+        }
+        if let Some(ss) = spec.same_site.as_deref() {
+          match ss {
+            "lax" => props.insert(NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteLax),
+            "strict" => props.insert(NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteStrict),
+            _ => {}
+          }
+        }
+      }
+      let Some(ck) = (unsafe { NSHTTPCookie::cookieWithProperties(&props) }) else {
+        eprintln!(
+          "[cookie-import] macOS cookieWithProperties skipped: {} ({})",
+          spec.name, spec.domain
+        );
+        continue;
+      };
+      ns_cookies.push(ck);
+    }
+    (ns_cookies, replace_conflicts)
+  }
+
+  pub(super) unsafe fn set_cookies_compat<F>(
+    cookie_store: &WKHTTPCookieStore,
+    ns_cookies: &[Retained<NSHTTPCookie>],
+    on_done: F,
+  ) where
+    F: FnOnce() + 'static,
+  {
+    if ns_cookies.is_empty() {
+      on_done();
+      return;
+    }
+    let has_batch: Bool =
+      msg_send![cookie_store, respondsToSelector: sel!(setCookies:completionHandler:)];
+    if has_batch.as_bool() {
+      let ns_array = NSArray::from_retained_slice(ns_cookies);
+      let done_cell = RefCell::new(Some(on_done));
+      let done_cb = block2::RcBlock::new(move || {
+        if let Some(cb) = done_cell.borrow_mut().take() {
+          cb();
+        }
+      });
+      cookie_store.setCookies_completionHandler(&ns_array, Some(&done_cb));
+    } else {
+      let remaining = Rc::new(Cell::new(ns_cookies.len()));
+      let done_cell: Rc<RefCell<Option<Box<dyn FnOnce()>>>> =
+        Rc::new(RefCell::new(Some(Box::new(on_done))));
+      for ck in ns_cookies {
+        let rem = Rc::clone(&remaining);
+        let done = Rc::clone(&done_cell);
+        let step_cb = block2::RcBlock::new(move || {
+          let left = rem.get().saturating_sub(1);
+          rem.set(left);
+          if left == 0 {
+            if let Some(cb) = done.borrow_mut().take() {
+              cb();
+            }
+          }
+        });
+        cookie_store.setCookie_completionHandler(ck, Some(&step_cb));
+      }
+    }
+  }
+
+  pub(super) fn merge_and_save_persisted_cookies(
+    path: &Path,
+    specs: &[ImportedCookieSpec],
+  ) -> Result<(), String> {
+    let now_ms = crate::storage::now_ms();
+    let mut existing = load_persisted_cookies(path);
+    for spec in specs {
+      let incoming_dom = spec.domain.to_ascii_lowercase();
+      let alt_dom = if let Some(bare) = incoming_dom.strip_prefix('.') {
+        bare.to_string()
+      } else {
+        format!(".{incoming_dom}")
+      };
+      existing.retain(|old| {
+        let old_dom = old.domain.to_ascii_lowercase();
+        !(old.name == spec.name && (old_dom == incoming_dom || old_dom == alt_dom))
+      });
+      let ttl = spec
+        .max_age_secs
+        .unwrap_or(SESSION_COOKIE_FALLBACK_MAX_AGE_SECS)
+        .clamp(60, 365 * 86_400) as u64;
+      existing.push(PersistedLegacyCookie {
+        name: spec.name.clone(),
+        value: spec.value.clone(),
+        domain: spec.domain.clone(),
+        path: if spec.path.is_empty() { "/".to_string() } else { spec.path.clone() },
+        secure: spec.secure,
+        http_only: spec.http_only,
+        same_site: spec.same_site.clone(),
+        expires_at_ms: Some(now_ms.saturating_add(ttl.saturating_mul(1000))),
+        session_only: false,
+      });
+    }
+    save_persisted_cookies(path, &existing)
+  }
+
+  pub(super) fn filter_persisted_for_url(
+    cookies: &[PersistedLegacyCookie],
+    host: &str,
+    path: &str,
+  ) -> (String, CookieExpirySummary) {
+    let now_ms = crate::storage::now_ms();
+    let mut pairs = Vec::new();
+    let mut metas = Vec::new();
+    for c in cookies {
+      let domain = c.domain.to_ascii_lowercase();
+      let domain_matches = match domain.strip_prefix('.') {
+        Some(d) => host == d || host.strip_suffix(d).is_some_and(|prefix| prefix.ends_with('.')),
+        None => host == domain,
+      };
+      let path_matches = path == c.path
+        || path.strip_prefix(&c.path).is_some_and(|suffix| c.path.ends_with('/') || suffix.starts_with('/'));
+      let expired = c.expires_at_ms.is_some_and(|exp| exp <= now_ms);
+      if domain_matches && path_matches && !expired {
+        metas.push(CookieMeta {
+          name: c.name.clone(),
+          http_only: c.http_only,
+          session_only: c.session_only,
+          expires_at_ms: c.expires_at_ms,
+        });
+        pairs.push((c.path.len(), format!("{}={}", c.name, c.value)));
+      }
+    }
+    pairs.sort_by_key(|(path_len, _)| std::cmp::Reverse(*path_len));
+    let header = pairs.into_iter().map(|(_, pair)| pair).collect::<Vec<_>>().join("; ");
+    let summary = summarize_cookie_expiry(&metas, now_ms);
+    (header, summary)
+  }
+
+  pub(super) fn filter_persisted_for_hosts(
+    cookies: &[PersistedLegacyCookie],
+    allowed_hosts: &[String],
+  ) -> Vec<ImportedCookieSpec> {
+    let now_ms = crate::storage::now_ms();
+    let mut out = Vec::new();
+    for c in cookies {
+      let domain_norm = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+      if domain_norm.is_empty()
+        || (!allowed_hosts.is_empty()
+          && !allowed_hosts
+            .iter()
+            .any(|allowed| crate::providers::host_matches(&domain_norm, allowed)))
+      {
+        continue;
+      }
+      if c.expires_at_ms.is_some_and(|exp| exp <= now_ms) || c.name.is_empty() {
+        continue;
+      }
+      let max_age_secs = c
+        .expires_at_ms
+        .map(|exp| ((exp.saturating_sub(now_ms)) / 1000).clamp(1, 365 * 86_400) as i64);
+      out.push(ImportedCookieSpec {
+        name: c.name.clone(),
+        value: c.value.clone(),
+        domain: if c.domain.starts_with('.') {
+          c.domain.to_ascii_lowercase()
+        } else {
+          domain_norm
+        },
+        path: if c.path.is_empty() { "/".to_string() } else { c.path.clone() },
+        secure: c.secure,
+        http_only: c.http_only,
+        same_site: c.same_site.clone(),
+        max_age_secs,
+      });
+    }
+    out
+  }
+
+  pub(super) unsafe fn get_live_cookie_store(uuid: Uuid) -> Option<Retained<WKHTTPCookieStore>> {
+    let store_any = LEGACY_MACOS_STORES.with(|map| map.borrow().get(&uuid).and_then(Weak::load))?;
+    let cookie_store: Retained<WKHTTPCookieStore> = msg_send![&*store_any, httpCookieStore];
+    Some(cookie_store)
+  }
+
+  pub(super) fn remove_live_store(uuid: Uuid) {
+    LEGACY_MACOS_STORES.with(|map| {
+      map.borrow_mut().remove(&uuid);
+    });
+  }
+
+  pub(super) unsafe fn bind_webview_on_main(
+    wk: &WKWebView,
+    uuid: Uuid,
+    profile_dir: PathBuf,
+    tx: tokio::sync::oneshot::Sender<Result<(), String>>,
+  ) {
+    let store = wk.configuration().websiteDataStore();
+    let is_persistent: Bool = msg_send![&*store, isPersistent];
+    if is_persistent.as_bool() {
+      let _ = tx.send(Err(
+        "WKWebsiteDataStore fell back to shared persistent store; blocked to prevent account mixing"
+          .to_string(),
+      ));
+      return;
+    }
+
+    let store_any: &AnyObject = &*((&*store as *const objc2_web_kit::WKWebsiteDataStore).cast::<AnyObject>());
+    let store_weak = Weak::new(store_any);
+    LEGACY_MACOS_STORES.with(|map| {
+      map.borrow_mut().insert(uuid, store_weak);
+    });
+
+    let existing_obs = objc2::ffi::objc_getAssociatedObject(
+      (wk as *const WKWebView) as *mut AnyObject,
+      (&raw const LEGACY_COOKIE_OBSERVER_ASSOC_KEY).cast::<std::ffi::c_void>(),
+    );
+    if !existing_obs.is_null() {
+      let _ = tx.send(Ok(()));
+      return;
+    }
+
+    let cookie_file = cookie_file_for_dir(&profile_dir);
+    let persisted = load_persisted_cookies(&cookie_file);
+    let now_ms = crate::storage::now_ms();
+    let specs: Vec<ImportedCookieSpec> = persisted
+      .into_iter()
+      .map(|c| {
+        let max_age_secs = c
+          .expires_at_ms
+          .map(|exp| ((exp.saturating_sub(now_ms)) / 1000).clamp(60, 365 * 86_400) as i64);
+        ImportedCookieSpec {
+          name: c.name,
+          value: c.value,
+          domain: c.domain,
+          path: c.path,
+          secure: c.secure,
+          http_only: c.http_only,
+          same_site: c.same_site,
+          max_age_secs,
+        }
+      })
+      .collect();
+    let (ns_cookies, _) = build_ns_cookies(&specs);
+
+    let wk_any: &AnyObject = &*((wk as *const WKWebView).cast::<AnyObject>());
+    let wk_weak = Weak::new(wk_any);
+    let cookie_store = store.httpCookieStore();
+    let cookie_store_for_obs = cookie_store.clone();
+    set_cookies_compat(&cookie_store, &ns_cookies, move || {
+      if let (Some(wk_strong), Some(mtm)) = (wk_weak.load(), MainThreadMarker::new()) {
+        let allocated = mtm.alloc::<MaamCookieStoreObserver>();
+        let set = allocated.set_ivars(CookieStoreObserverIvars { cookie_file });
+        let observer: Retained<MaamCookieStoreObserver> = unsafe { msg_send![super(set), init] };
+        unsafe {
+          objc2::ffi::objc_setAssociatedObject(
+            Retained::as_ptr(&wk_strong) as *mut AnyObject,
+            (&raw const LEGACY_COOKIE_OBSERVER_ASSOC_KEY).cast::<std::ffi::c_void>(),
+            Retained::as_ptr(&observer) as *mut AnyObject,
+            objc2::ffi::OBJC_ASSOCIATION_RETAIN_NONATOMIC,
+          );
+          let _: () = msg_send![&*cookie_store_for_obs, addObserver: &*observer];
+        }
+      }
+      let _ = tx.send(Ok(()));
+    });
+  }
+}
+
+#[cfg(target_os = "macos")]
+pub async fn bind_legacy_macos_webview(
+  webview: &tauri::Webview,
+  uuid: Uuid,
+  profile_dir: &Path,
+) -> Result<(), String> {
+  if supports_macos_14_data_store() {
+    return Ok(());
+  }
+  let dir_owned = profile_dir.to_path_buf();
+  let (tx, rx) = tokio::sync::oneshot::channel();
+  webview
+    .with_webview(move |platform_wv| unsafe {
+      let wk: &objc2_web_kit::WKWebView = &*platform_wv.inner().cast();
+      macos_legacy_store::bind_webview_on_main(wk, uuid, dir_owned, tx);
+    })
+    .map_err(|e| format!("Failed to access macOS WebView: {e}"))?;
+  rx.await
+    .map_err(|_| "macOS legacy WebView binding interrupted".to_string())?
 }
 
 #[cfg(desktop)]
@@ -1029,11 +1555,15 @@ pub fn verify_desktop_profile_binding(
 ) -> impl std::future::Future<Output = Result<(), String>> + Send {
   #[cfg(target_os = "macos")]
   {
-    let _ = expected_dir;
+    let expected_owned = expected_dir.to_path_buf();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let res = webview
       .with_webview(move |platform_wv| unsafe {
         let wk: &objc2_web_kit::WKWebView = &*platform_wv.inner().cast();
+        if !supports_macos_14_data_store() {
+          macos_legacy_store::bind_webview_on_main(wk, expected_uuid, expected_owned, tx);
+          return;
+        }
         let store = wk.configuration().websiteDataStore();
         let check = match store.identifier() {
           Some(ns_uuid) => {
@@ -1414,9 +1944,35 @@ pub async fn read_macos_cookies_for_url(
 
   let host = url.host_str().ok_or_else(|| "服务域名无效".to_string())?.to_owned();
   let path = url.path().to_owned();
+  let cookie_file = macos_legacy_store::cookie_file_for_app(app, uuid);
   let (sender, receiver) = tokio::sync::oneshot::channel();
   app
     .run_on_main_thread(move || {
+      if !supports_macos_14_data_store() {
+        if let Some(cookie_store) = unsafe { macos_legacy_store::get_live_cookie_store(uuid) } {
+          let sender = RefCell::new(Some(sender));
+          let callback = block2::RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
+            let snapshot = macos_legacy_store::snapshot_ns_cookies(unsafe { cookies.as_ref() });
+            if let Some(ref file) = cookie_file {
+              let _ = macos_legacy_store::save_persisted_cookies(file, &snapshot);
+            }
+            let res = macos_legacy_store::filter_persisted_for_url(&snapshot, &host, &path);
+            if let Some(sender) = sender.borrow_mut().take() {
+              let _ = sender.send(Ok(res));
+            }
+          });
+          unsafe { cookie_store.getAllCookies(&callback) };
+          return;
+        }
+        let persisted = cookie_file
+          .as_deref()
+          .map(macos_legacy_store::load_persisted_cookies)
+          .unwrap_or_default();
+        let res = macos_legacy_store::filter_persisted_for_url(&persisted, &host, &path);
+        let _ = sender.send(Ok(res));
+        return;
+      }
+
       let identifier = NSString::from_str(&uuid.to_string());
       let Some(identifier) = NSUUID::initWithUUIDString(NSUUID::alloc(), &identifier) else {
         let _ = sender.send(Err("账号资料标识无效".to_string()));
@@ -1468,7 +2024,7 @@ pub async fn read_macos_cookies_for_url(
           let _ = sender.send(Ok((header, summary)));
         }
       });
-  unsafe { store.httpCookieStore().getAllCookies(&callback) };
+      unsafe { store.httpCookieStore().getAllCookies(&callback) };
     })
     .map_err(|_| "读取账号 Cookie 失败".to_string())?;
   receiver.await.map_err(|_| "读取账号 Cookie 中断".to_string())?
@@ -1480,14 +2036,8 @@ pub async fn write_macos_cookies_to_store(
   uuid: Uuid,
   specs: &[ImportedCookieSpec],
 ) -> Result<(), String> {
-  use objc2::runtime::AnyObject;
   use objc2::{AnyThread, MainThreadMarker};
-  use objc2_foundation::{
-    ns_string, NSArray, NSDate, NSHTTPCookie, NSHTTPCookieDomain, NSHTTPCookieExpires,
-    NSHTTPCookieName, NSHTTPCookiePath, NSHTTPCookiePropertyKey, NSHTTPCookieSameSiteLax,
-    NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteStrict, NSHTTPCookieSecure,
-    NSHTTPCookieValue, NSMutableDictionary, NSString, NSUUID,
-  };
+  use objc2_foundation::{NSArray, NSHTTPCookie, NSString, NSUUID};
   use objc2_web_kit::WKWebsiteDataStore;
   use std::cell::RefCell;
   use std::ptr::NonNull;
@@ -1496,80 +2046,43 @@ pub async fn write_macos_cookies_to_store(
     return Ok(());
   }
   let specs_owned = specs.to_vec();
+  let cookie_file = macos_legacy_store::cookie_file_for_app(app, uuid);
+  if !supports_macos_14_data_store() {
+    if let Some(ref file) = cookie_file {
+      macos_legacy_store::merge_and_save_persisted_cookies(file, &specs_owned)?;
+    }
+  }
   let (sender, receiver) = tokio::sync::oneshot::channel();
   app
     .run_on_main_thread(move || {
-      let identifier = NSString::from_str(&uuid.to_string());
-      let Some(identifier) = NSUUID::initWithUUIDString(NSUUID::alloc(), &identifier) else {
-        let _ = sender.send(Err("账号资料标识无效".to_string()));
-        return;
-      };
-      let Some(main_thread) = MainThreadMarker::new() else {
-        let _ = sender.send(Err("写入账号 Cookie 失败".to_string()));
-        return;
-      };
-      let store = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&identifier, main_thread) };
-      let cookie_store = unsafe { store.httpCookieStore() };
-
-      let mut ns_cookies = Vec::with_capacity(specs_owned.len());
-      let mut replace_conflicts: Vec<(String, String)> = Vec::new();
-      for spec in &specs_owned {
-        let name = NSString::from_str(&spec.name);
-        let value = NSString::from_str(&spec.value);
-        let path = NSString::from_str(&spec.path);
-        let domain = NSString::from_str(&spec.domain);
-        if let Some(bare) = spec.domain.strip_prefix('.') {
-          replace_conflicts.push((spec.name.clone(), bare.to_ascii_lowercase()));
-        } else {
-          replace_conflicts.push((spec.name.clone(), format!(".{}", spec.domain.to_ascii_lowercase())));
-        }
-
-        let props: objc2::rc::Retained<NSMutableDictionary<NSHTTPCookiePropertyKey, AnyObject>> =
-          unsafe {
-            NSMutableDictionary::from_slices(
-              &[
-                NSHTTPCookieName,
-                NSHTTPCookieValue,
-                NSHTTPCookiePath,
-                NSHTTPCookieDomain,
-              ],
-              &[&*name, &*value, &*path, &*domain],
-            )
-          };
-        let ttl = spec
-          .max_age_secs
-          .unwrap_or(SESSION_COOKIE_FALLBACK_MAX_AGE_SECS)
-          .clamp(60, 365 * 86_400);
-        let expires_date = NSDate::dateWithTimeIntervalSinceNow(ttl as f64);
-        unsafe {
-          props.insert(NSHTTPCookieExpires, &*expires_date);
-          if spec.secure {
-            props.insert(NSHTTPCookieSecure, ns_string!("TRUE"));
-          }
-          if spec.http_only {
-            props.insert(ns_string!("HttpOnly"), ns_string!("TRUE"));
-          }
-          if let Some(ss) = spec.same_site.as_deref() {
-            match ss {
-              "lax" => props.insert(NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteLax),
-              "strict" => props.insert(NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteStrict),
-              _ => {}
-            }
-          }
-        }
-        let Some(ck) = (unsafe { NSHTTPCookie::cookieWithProperties(&props) }) else {
-          eprintln!("[cookie-import] macOS cookieWithProperties skipped: {} ({})", spec.name, spec.domain);
-          continue;
+      let cookie_store = if supports_macos_14_data_store() {
+        let identifier = NSString::from_str(&uuid.to_string());
+        let Some(identifier) = NSUUID::initWithUUIDString(NSUUID::alloc(), &identifier) else {
+          let _ = sender.send(Err("账号资料标识无效".to_string()));
+          return;
         };
-        ns_cookies.push(ck);
-      }
+        let Some(main_thread) = MainThreadMarker::new() else {
+          let _ = sender.send(Err("写入账号 Cookie 失败".to_string()));
+          return;
+        };
+        let store = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&identifier, main_thread) };
+        unsafe { store.httpCookieStore() }
+      } else {
+        match unsafe { macos_legacy_store::get_live_cookie_store(uuid) } {
+          Some(live) => live,
+          None => {
+            let _ = sender.send(Ok(()));
+            return;
+          }
+        }
+      };
 
+      let (ns_cookies, replace_conflicts) = macos_legacy_store::build_ns_cookies(&specs_owned);
       if ns_cookies.is_empty() {
         let _ = sender.send(Err("未能构造有效的 macOS Cookie，请检查粘贴格式".to_string()));
         return;
       }
 
-      let ns_array = NSArray::from_retained_slice(&ns_cookies);
       let sender_cell = RefCell::new(Some(sender));
       let cookie_store_for_set = cookie_store.clone();
       let set_all_cb = block2::RcBlock::new(move |existing: NonNull<NSArray<NSHTTPCookie>>| {
@@ -1583,13 +2096,14 @@ pub async fn write_macos_cookies_to_store(
             unsafe { cookie_store_for_set.deleteCookie_completionHandler(&old, None) };
           }
         }
-        let sender_done = RefCell::new(sender_cell.borrow_mut().take());
-        let done_cb = block2::RcBlock::new(move || {
-          if let Some(tx) = sender_done.borrow_mut().take() {
-            let _ = tx.send(Ok(()));
-          }
-        });
-        unsafe { cookie_store_for_set.setCookies_completionHandler(&ns_array, Some(&done_cb)) };
+        let tx = sender_cell.borrow_mut().take();
+        unsafe {
+          macos_legacy_store::set_cookies_compat(&cookie_store_for_set, &ns_cookies, move || {
+            if let Some(tx) = tx {
+              let _ = tx.send(Ok(()));
+            }
+          });
+        }
       });
       unsafe { cookie_store.getAllCookies(&set_all_cb) };
     })
@@ -1621,9 +2135,35 @@ pub async fn read_macos_cookie_specs_for_hosts(
   use std::cell::RefCell;
   use std::ptr::NonNull;
 
+  let cookie_file = macos_legacy_store::cookie_file_for_app(app, uuid);
   let (sender, receiver) = tokio::sync::oneshot::channel();
   app
     .run_on_main_thread(move || {
+      if !supports_macos_14_data_store() {
+        if let Some(cookie_store) = unsafe { macos_legacy_store::get_live_cookie_store(uuid) } {
+          let sender = RefCell::new(Some(sender));
+          let callback = block2::RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
+            let snapshot = macos_legacy_store::snapshot_ns_cookies(unsafe { cookies.as_ref() });
+            if let Some(ref file) = cookie_file {
+              let _ = macos_legacy_store::save_persisted_cookies(file, &snapshot);
+            }
+            let out = macos_legacy_store::filter_persisted_for_hosts(&snapshot, &allowed_hosts);
+            if let Some(sender) = sender.borrow_mut().take() {
+              let _ = sender.send(Ok(out));
+            }
+          });
+          unsafe { cookie_store.getAllCookies(&callback) };
+          return;
+        }
+        let persisted = cookie_file
+          .as_deref()
+          .map(macos_legacy_store::load_persisted_cookies)
+          .unwrap_or_default();
+        let out = macos_legacy_store::filter_persisted_for_hosts(&persisted, &allowed_hosts);
+        let _ = sender.send(Ok(out));
+        return;
+      }
+
       let identifier = NSString::from_str(&uuid.to_string());
       let Some(identifier) = NSUUID::initWithUUIDString(NSUUID::alloc(), &identifier) else {
         let _ = sender.send(Err("账号资料标识无效".to_string()));
@@ -1691,7 +2231,7 @@ pub async fn read_macos_cookie_specs_for_hosts(
           let _ = sender.send(Ok(out));
         }
       });
-  unsafe { store.httpCookieStore().getAllCookies(&callback) };
+      unsafe { store.httpCookieStore().getAllCookies(&callback) };
     })
     .map_err(|_| "读取账号 Cookie 失败".to_string())?;
   receiver.await.map_err(|_| "读取账号 Cookie 中断".to_string())?
@@ -2424,7 +2964,20 @@ pub async fn delete_desktop_profile(
 
   #[cfg(target_os = "macos")]
   {
-    let _ = app_data_dir;
+    if !supports_macos_14_data_store() {
+      let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+      let _ = app.run_on_main_thread(move || {
+        macos_legacy_store::remove_live_store(parsed);
+        let _ = tx.send(());
+      });
+      let _ = rx.await;
+      let profile_dir = app_data_dir.join("profiles").join(uuid_str);
+      if profile_dir.exists() {
+        std::fs::remove_dir_all(&profile_dir)
+          .map_err(|e| format!("Failed to remove profile directory: {e}"))?;
+      }
+      return Ok(());
+    }
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
     let uuid_formatted = parsed.hyphenated().to_string();
     let tx_cell = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
@@ -2594,7 +3147,7 @@ pub fn focus_main_window(app: &tauri::AppHandle) {
 
 #[cfg(target_os = "macos")]
 fn ensure_cue_callback_scheme_registered(app_data_dir: &Path) -> Result<(), String> {
-  const RELAY_MARKER: &str = "v4";
+  const RELAY_MARKER: &str = "v5";
   let lsreg = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
   let _ = std::fs::create_dir_all(app_data_dir);
 
@@ -2611,7 +3164,15 @@ fn ensure_cue_callback_scheme_registered(app_data_dir: &Path) -> Result<(), Stri
 
   let relay_dir = app_data_dir.join("cue-relay");
   let _ = std::fs::create_dir_all(&relay_dir);
-  let relay_app = relay_dir.join("叠号.app");
+  let old_cn_relay = relay_dir.join("叠号.app");
+  if old_cn_relay.exists() {
+    let _ = std::process::Command::new(lsreg)
+      .args(["-u"])
+      .arg(&old_cn_relay)
+      .output();
+    let _ = std::fs::remove_dir_all(&old_cn_relay);
+  }
+  let relay_app = relay_dir.join("Muse Talk.app");
   let plist_path = relay_app.join("Contents/Info.plist");
   let marker_path = relay_app.join("Contents/Resources/relay-version");
   if relay_app.exists()
@@ -2655,8 +3216,8 @@ fn ensure_cue_callback_scheme_registered(app_data_dir: &Path) -> Result<(), Stri
     r#"[{"CFBundleURLName":"Cue Auth Callback","CFBundleURLSchemes":["cuedev"]}]"#;
   let plutil_args: [&[&str]; 5] = [
     &["-replace", "CFBundleIdentifier", "-string", "com.ldjx.accountmanager.cue-relay"],
-    &["-replace", "CFBundleName", "-string", "叠号"],
-    &["-replace", "CFBundleDisplayName", "-string", "叠号"],
+    &["-replace", "CFBundleName", "-string", "Muse Talk"],
+    &["-replace", "CFBundleDisplayName", "-string", "Muse Talk"],
     &["-replace", "LSUIElement", "-bool", "true"],
     &["-replace", "CFBundleURLTypes", "-json", url_types_json],
   ];
@@ -2975,9 +3536,9 @@ where
               return;
             }
             #[cfg(target_os = "android")]
-            let body_html = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Muse Talk</title></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:64px 20px;color:#111\"><h3>Hark 授权已完成</h3><p style=\"color:#666;margin-bottom:20px\">正在自动返回「Muse Talk」…</p><a href=\"hark-desktop://oauth-done\" style=\"display:inline-block;padding:10px 22px;background:#07c160;color:#fff;border-radius:8px;text-decoration:none;font-weight:600\">点击返回「Muse Talk」</a><script>try{window.location.replace('hark-desktop://oauth-done');}catch(e){}setTimeout(function(){window.close()},500);</script></body></html>";
+            let body_html = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Muse Talk</title></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:64px 20px;color:#111\"><h3>Hark Authorization Completed</h3><p style=\"color:#666;margin-bottom:20px\">Returning to Muse Talk…</p><a href=\"hark-desktop://oauth-done\" style=\"display:inline-block;padding:10px 22px;background:#07c160;color:#fff;border-radius:8px;text-decoration:none;font-weight:600\">Return to Muse Talk</a><script>try{window.location.replace('hark-desktop://oauth-done');}catch(e){}setTimeout(function(){window.close()},500);</script></body></html>";
             #[cfg(not(target_os = "android"))]
-            let body_html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Muse Talk</title></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:64px 20px;color:#111\"><h3>Hark 授权已完成</h3><p style=\"color:#666\">正在返回「Muse Talk」，您可以关闭此页面。</p><script>setTimeout(function(){window.close()},500)</script></body></html>";
+            let body_html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Muse Talk</title></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:64px 20px;color:#111\"><h3>Hark Authorization Completed</h3><p style=\"color:#666\">Returning to Muse Talk. You may close this page.</p><script>setTimeout(function(){window.close()},500)</script></body></html>";
             let resp = format!(
               "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
               body_html.len(),
