@@ -6572,6 +6572,7 @@ impl SessionManager {
           && (created_key.provider_id.is_muse() || created_key.provider_id.is_hark())
         {
           let mut locked = self.inner.lock().await;
+          let mut store_dirty = false;
           if let Some(acc) = locked
             .store
             .accounts
@@ -6580,8 +6581,11 @@ impl SessionManager {
           {
             if acc.auth_state == AuthState::Authenticated && !acc.lightweight_chat {
               acc.lightweight_chat = true;
-              let _ = save_store_atomic(&locked.store_path, &locked.store);
+              store_dirty = true;
             }
+          }
+          if store_dirty {
+            let _ = save_store_atomic(&locked.store_path, &locked.store);
           }
         }
       }
@@ -8070,6 +8074,7 @@ impl SessionManager {
         let switch_to_native = {
           let mut locked = self.inner.lock().await;
           let mut use_native = false;
+          let mut store_dirty = false;
           if let Some(acc) = locked
             .store
             .accounts
@@ -8080,10 +8085,13 @@ impl SessionManager {
               #[cfg(target_os = "macos")]
               if !platform::supports_macos_14_data_store() && !acc.lightweight_chat {
                 acc.lightweight_chat = true;
-                let _ = save_store_atomic(&locked.store_path, &locked.store);
+                store_dirty = true;
               }
               use_native = acc.lightweight_chat;
             }
+          }
+          if store_dirty {
+            let _ = save_store_atomic(&locked.store_path, &locked.store);
           }
           if use_native {
             if let Some(entry) = locked.warm_pool.remove(&key) {
