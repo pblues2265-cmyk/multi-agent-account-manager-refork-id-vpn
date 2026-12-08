@@ -109,6 +109,10 @@ const APP_COMMANDS: &[&str] = &[
   "test_cloud_sync",
   "push_cloud_sync",
   "pull_cloud_sync",
+  "read_clipboard_text",
+  "start_muse_chromium_login",
+  "cancel_muse_chromium_login",
+  "open_account_in_chromium",
 ];
 
 fn main() {

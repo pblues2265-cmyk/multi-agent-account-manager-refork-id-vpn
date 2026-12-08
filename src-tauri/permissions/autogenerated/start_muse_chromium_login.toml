@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-start-muse-chromium-login"
+description = "Enables the start_muse_chromium_login command without any pre-configured scope."
+commands.allow = ["start_muse_chromium_login"]
+
+[[permission]]
+identifier = "deny-start-muse-chromium-login"
+description = "Denies the start_muse_chromium_login command without any pre-configured scope."
+commands.deny = ["start_muse_chromium_login"]
