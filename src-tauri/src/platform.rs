@@ -73,6 +73,48 @@ pub fn open_external_browser(url: &str) -> Result<(), String> {
   open::that_detached(clean).map_err(|e| format!("打开系统浏览器失败: {e}"))
 }
 
+#[cfg(desktop)]
+pub fn open_external_browser_prefer_modern(url: &str) -> Result<(), String> {
+  let clean = url.trim();
+  if clean.is_empty() {
+    return Err("目标链接为空".to_string());
+  }
+  #[cfg(target_os = "macos")]
+  {
+    if !supports_macos_14_data_store() {
+      let home = std::env::var("HOME").unwrap_or_default();
+      let modern_browsers = [
+        "Google Chrome",
+        "Brave Browser",
+        "Microsoft Edge",
+        "Firefox",
+        "Chromium",
+        "Vivaldi",
+        "Opera",
+      ];
+      for app_name in modern_browsers {
+        let sys_app = format!("/Applications/{app_name}.app");
+        let user_app = format!("{home}/Applications/{app_name}.app");
+        if std::path::Path::new(&sys_app).exists()
+          || (!home.is_empty() && std::path::Path::new(&user_app).exists())
+        {
+          if let Ok(o) = std::process::Command::new("/usr/bin/open")
+            .arg("-a")
+            .arg(app_name)
+            .arg(clean)
+            .output()
+          {
+            if o.status.success() {
+              return Ok(());
+            }
+          }
+        }
+      }
+    }
+  }
+  open_external_browser(clean)
+}
+
 pub const SUPPORTS_ACCOUNT_PROXY: bool = true;
 
 pub fn parse_account_timezone(raw: &str) -> Result<Option<String>, String> {
@@ -1857,6 +1899,104 @@ pub fn build_macos_legacy_webkit_compat_init_js() -> &'static str {
       };
     }
 
+    // Safari 14 lacks BroadcastChannel (added in Safari 15.4); many Next.js / auth flows depend on it.
+    if (typeof window.BroadcastChannel === 'undefined') {
+      const channels = Object.create(null);
+      window.BroadcastChannel = class BroadcastChannel {
+        constructor(name) {
+          this.name = String(name || '');
+          this.onmessage = null;
+          this.onmessageerror = null;
+          this._listeners = [];
+          this._closed = false;
+          if (!channels[this.name]) channels[this.name] = new Set();
+          channels[this.name].add(this);
+        }
+        postMessage(data) {
+          if (this._closed) return;
+          const set = channels[this.name];
+          if (!set) return;
+          set.forEach((peer) => {
+            if (peer === this || peer._closed) return;
+            setTimeout(() => {
+              if (peer._closed) return;
+              const evt = { data, origin: location.origin, type: 'message' };
+              try { if (typeof peer.onmessage === 'function') peer.onmessage(evt); } catch (_) {}
+              peer._listeners.forEach((fn) => { try { fn(evt); } catch (_) {} });
+            }, 0);
+          });
+        }
+        addEventListener(type, fn) {
+          if (type === 'message' && typeof fn === 'function') this._listeners.push(fn);
+        }
+        removeEventListener(type, fn) {
+          if (type === 'message') this._listeners = this._listeners.filter((x) => x !== fn);
+        }
+        close() {
+          this._closed = true;
+          const set = channels[this.name];
+          if (set) set.delete(this);
+        }
+      };
+    }
+
+    // Safari 14 lacks AbortSignal.prototype.throwIfAborted & AbortSignal.reason (added in 15.4).
+    if (typeof AbortSignal !== 'undefined' && AbortSignal.prototype) {
+      if (typeof AbortSignal.prototype.throwIfAborted !== 'function') {
+        AbortSignal.prototype.throwIfAborted = function() {
+          if (this.aborted) {
+            throw (this.reason !== undefined ? this.reason : new DOMException('Aborted', 'AbortError'));
+          }
+        };
+      }
+      if (typeof AbortController !== 'undefined' && AbortController.prototype && !('reason' in AbortSignal.prototype)) {
+        const origAbort = AbortController.prototype.abort;
+        AbortController.prototype.abort = function(reason) {
+          try {
+            if (this.signal && this.signal.reason === undefined) {
+              Object.defineProperty(this.signal, 'reason', {
+                configurable: true,
+                value: reason !== undefined ? reason : new DOMException('Aborted', 'AbortError')
+              });
+            }
+          } catch (_) {}
+          return origAbort.call(this);
+        };
+      }
+    }
+
+    if (typeof Response !== 'undefined' && typeof Response.json !== 'function') {
+      Response.json = function(data, init) {
+        const headers = new Headers((init && init.headers) || {});
+        if (!headers.has('content-type')) headers.set('content-type', 'application/json');
+        return new Response(JSON.stringify(data), Object.assign({}, init || {}, { headers }));
+      };
+    }
+
+    if (typeof window.requestIdleCallback !== 'function') {
+      window.requestIdleCallback = function(cb, opts) {
+        const start = Date.now();
+        const timeout = (opts && typeof opts.timeout === 'number') ? Math.min(opts.timeout, 50) : 16;
+        return setTimeout(() => {
+          cb({ didTimeout: false, timeRemaining: () => Math.max(0, 50 - (Date.now() - start)) });
+        }, timeout);
+      };
+      window.cancelIdleCallback = function(id) { clearTimeout(id); };
+    }
+
+    if (typeof HTMLDialogElement === 'undefined' && typeof HTMLElement !== 'undefined') {
+      const proto = HTMLElement.prototype;
+      if (typeof proto.showModal !== 'function') {
+        proto.showModal = function() { this.setAttribute('open', ''); this.style.display = 'block'; };
+      }
+      if (typeof proto.show !== 'function') {
+        proto.show = function() { this.setAttribute('open', ''); this.style.display = 'block'; };
+      }
+      if (typeof proto.close !== 'function') {
+        proto.close = function() { this.removeAttribute('open'); this.style.display = 'none'; };
+      }
+    }
+
     // Safari 14.0-15.3 lacks CSS @layer support (drops Tailwind v4 stylesheets completely).
     if (typeof CSSLayerBlockRule === 'undefined') {
       const unwrapCssLayers = (css) => {
@@ -2699,6 +2839,36 @@ pub async fn write_cookie_clipboard(app: &tauri::AppHandle, header: String) -> R
     })
     .map_err(|_| "无法写入系统剪贴板，请重试".to_string())?;
   receiver.await.map_err(|_| "写入系统剪贴板中断".to_string())?
+}
+
+pub async fn read_system_clipboard_text(app: &tauri::AppHandle) -> Result<String, String> {
+  #[cfg(any(target_os = "macos", windows))]
+  {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app
+      .run_on_main_thread(move || {
+        let res = arboard::Clipboard::new()
+          .and_then(|mut cb| cb.get_text())
+          .map_err(|e| format!("无法读取系统剪贴板: {e}"));
+        let _ = sender.send(res);
+      })
+      .map_err(|_| "无法访问系统剪贴板".to_string())?;
+    let res = receiver.await.map_err(|_| "读取系统剪贴板中断".to_string())?;
+    #[cfg(target_os = "macos")]
+    if res.is_err() {
+      if let Ok(out) = std::process::Command::new("/usr/bin/pbpaste").output() {
+        if out.status.success() {
+          return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+        }
+      }
+    }
+    return res;
+  }
+  #[cfg(not(any(target_os = "macos", windows)))]
+  {
+    let _ = app;
+    Err("当前平台不支持自动读取剪贴板，请手动粘贴".to_string())
+  }
 }
 
 const SESSION_COOKIE_FALLBACK_MAX_AGE_SECS: i64 = 7 * 86_400;

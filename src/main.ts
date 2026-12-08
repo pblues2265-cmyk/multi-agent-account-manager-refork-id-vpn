@@ -34,6 +34,7 @@ import type {
   ExportSyncBundleResponse,
   GroupChatMessage,
   GroupChatRecord,
+  GroupMediaAttachment,
   GroupMemberRole,
   GroupSharedSkill,
   GroupWorkflowMode,
@@ -60,7 +61,17 @@ import type {
   UpdateCheckResult,
   UpdateProgressEvent,
 } from "./types";
-import { bindBusinessHubEvents, renderBusinessHubModal } from "./business_hub";
+import {
+  addContentToAutoPostQueue,
+  bindBusinessHubEvents,
+  getGroupPipeline,
+  inferAccountPoolRole,
+  isMessageApproved,
+  markMessageApproved,
+  renderBusinessHubModal,
+  saveGroupPipeline,
+  setHubActiveTab,
+} from "./business_hub";
 
 type AccountDraft = {
   draft: string;
@@ -373,13 +384,61 @@ type ModalMode =
       statusFilter: "all" | "alerts" | "available";
       refreshingAll?: boolean;
     }
-  | { kind: "business-hub" };
+  | { kind: "business-hub" }
+  | {
+      kind: "media-preview";
+      source: "group" | "direct";
+      groupId?: string;
+      providerId?: ProviderId;
+      accountUuid?: string;
+      msgId: string;
+      senderName: string;
+      senderKey: AccountKey | null;
+      content: string;
+      media: GroupMediaAttachment[];
+      revisionDraft: string;
+      revisionAttachments: DirectUploadAttachment[];
+      submitting?: boolean;
+    };
 
 let directTopicsOpen = false;
 let pendingScrollMessageId: string | null = null;
 let dashboardProviderFilter = "all";
 let dashboardStatusFilter: "all" | "alerts" | "available" = "all";
 let dashboardRefreshingAll = false;
+const groupAttachedFiles: Record<string, DirectUploadAttachment[]> = {};
+let teamQuickPresetBusy = false;
+
+async function readFileListToAttachments(
+  files: FileList | null,
+  existing: DirectUploadAttachment[]
+): Promise<DirectUploadAttachment[]> {
+  const out = existing.slice(0, 3);
+  if (!files || files.length === 0) return out;
+  for (let i = 0; i < files.length && out.length < 3; i++) {
+    const file = files[i];
+    if (!file || file.size > 10 * 1024 * 1024) continue;
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(new Error("read failed"));
+        reader.readAsDataURL(file);
+      });
+      const comma = dataUrl.indexOf(",");
+      const b64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+      out.push({
+        name: file.name,
+        mimeType: file.type || "image/png",
+        dataBase64: b64,
+        size: file.size,
+      });
+    } catch {
+      // ignore failed file
+    }
+  }
+  return out;
+}
 
 const UNREAD_STORAGE_KEY = "maam_unread_counts_v1";
 let unreadCountsMap: Record<string, number> = loadUnreadCountsMap();
@@ -1468,7 +1527,7 @@ function setChatPlatformFilter(next: string): void {
 }
 
 const mobileCollapsedGroups = new Set<string>(loadStringSetStorage(MOBILE_COLLAPSED_GROUPS_KEY));
-type DesktopTab = "chats" | "contacts" | "pools";
+type DesktopTab = "chats" | "contacts" | "teams" | "pools";
 let desktopTab: DesktopTab = "chats";
 let desktopSearchQuery = "";
 let desktopQuickMenuOpen = false;
@@ -2085,6 +2144,13 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
         <button class="wx-rail-btn ${desktopTab === "contacts" ? "active" : ""}" data-desktop-tab="contacts" title="${tHtml("通讯录（AI 平台与账号）")}" type="button">
           <span class="wx-rail-icon">${ICON_CONTACTS_RAIL}</span>
           <span class="wx-rail-label">${tHtml("通讯录")}</span>
+        </button>
+        <button class="wx-rail-btn ${desktopTab === "teams" ? "active" : ""}" data-desktop-tab="teams" title="Grup Tim Agen — Buat grup (misal Grup Konten), perintah pakai @mention, agen lain membaca &amp; menunggu perintah" type="button">
+          <span class="wx-rail-icon">
+            ${ICON_GROUP}
+            ${state.groupChats.length > 0 ? `<span class="wx-badge-dot">${state.groupChats.length > 99 ? "99+" : state.groupChats.length}</span>` : ""}
+          </span>
+          <span class="wx-rail-label">Grup Tim</span>
         </button>
         <button class="wx-rail-btn ${desktopTab === "pools" ? "active" : ""}" data-desktop-tab="pools" title="${tHtml("代理池路由")}" type="button">
           <span class="wx-rail-icon">${ICON_POOL_RAIL}</span>
@@ -2864,12 +2930,110 @@ function renderDesktopPoolsTab(state: ManagerSnapshot, query: string): string {
   `;
 }
 
+function renderDesktopTeamsTab(state: ManagerSnapshot, query: string): string {
+  const q = query.trim().toLowerCase();
+  const groups = state.groupChats.filter((g) => {
+    if (!q) return true;
+    if (g.name.toLowerCase().includes(q)) return true;
+    return g.members.some((m) => resolveMemberMeta(state, m).alias.toLowerCase().includes(q));
+  });
+
+  const groupsHtml =
+    groups.length === 0
+      ? `
+        <div class="wx-empty-hint">
+          <div style="font-weight:600;margin-bottom:4px;">Belum ada Grup Tim Agen</div>
+          <div>Klik <strong>+ Grup Konten</strong> atau <strong>+ Grup Kustom</strong> di atas untuk membuat grup berisi beberapa agen yang bisa diperintah pakai <code>@mention</code> sementara agen lain membaca konteks &amp; menunggu giliran.</div>
+        </div>
+      `
+      : groups
+          .map((g) => {
+            const active = viewMode === "groups" && state.activeGroupId === g.id;
+            const pipe = getGroupPipeline(g.id);
+            const busyKeys = new Set(
+              g.messages
+                .filter(
+                  (m) =>
+                    m.role === "assistant" &&
+                    m.sender &&
+                    (m.status === "queued" || m.status === "sending" || m.status === "streaming")
+                )
+                .map((m) => `${m.sender!.providerId}:${m.sender!.uuid}`)
+            );
+            const modeLabel =
+              g.workflowMode === "review"
+                ? "Review Berurutan"
+                : g.workflowMode === "a2a_relay"
+                  ? "Estafet A2A"
+                  : "Mention & Standby";
+
+            const memberPillsHtml = g.members
+              .map((m) => {
+                const meta = resolveMemberMeta(state, m);
+                const isBusy = busyKeys.has(`${m.providerId}:${m.uuid}`);
+                const roleRec = g.memberRoles.find((r) => sameAccountKey(r.member, m));
+                const shortRole = roleRec?.role
+                  ? roleRec.role.split(":")[0].slice(0, 18)
+                  : "";
+                return `<span class="team-member-pill ${isBusy ? "busy" : "standby"}" title="${escapeHtml(roleRec?.role || "Standby membaca konteks & menunggu @mention")}">${isBusy ? "⚡" : "🟢"} @${escapeHtml(meta.alias)}${shortRole ? ` · ${escapeHtml(shortRole)}` : ""}</span>`;
+              })
+              .join("");
+
+            return `
+              <div class="team-group-card ${active ? "active" : ""}" data-select-group-id="${escapeHtml(g.id)}">
+                <div class="team-group-head">
+                  <div class="team-group-title-wrap">
+                    <div class="wx-contact-avatar wx-group-avatar-wrap">
+                      ${renderGroupAvatarGrid(state, g, "mini")}
+                    </div>
+                    <div>
+                      <div class="team-group-name">${escapeHtml(g.name)}</div>
+                      <div class="team-group-meta">
+                        <span class="wx-brand-tag">${escapeHtml(modeLabel)}</span>
+                        <span>${g.members.length} agen • ${g.messages.length} pesan</span>
+                        ${pipe ? `<span class="wx-brand-tag">Tahap ${Math.min(pipe.currentStageIdx + 1, pipe.stages.length)}/${pipe.stages.length}</span>` : ""}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div class="team-member-pills">${memberPillsHtml}</div>
+                <div class="team-group-actions">
+                  <button class="mini-btn primary-text" data-select-group-id="${escapeHtml(g.id)}" type="button">Buka Ruang →</button>
+                  <button class="mini-btn" data-team-edit-group="${escapeHtml(g.id)}" type="button">Atur Anggota</button>
+                  <button class="mini-btn danger" data-team-delete-group="${escapeHtml(g.id)}" type="button">Hapus</button>
+                </div>
+              </div>
+            `;
+          })
+          .join("");
+
+  return `
+    <div class="wx-pools-col team-tab-col">
+      <div class="wx-pools-head-card team-head-card">
+        <div>
+          <div class="wx-pools-head-title">Grup Tim Agen (Mention &amp; Standby)</div>
+          <div class="wx-pools-head-sub">Kumpulkan beberapa agen dalam 1 grup (misal <strong>Grup Konten</strong>). Perintahkan agen pakai <code>@mention</code> — agen lain otomatis membaca percakapan &amp; menunggu perintah tanpa ikut membalas.</div>
+        </div>
+        <div class="team-head-btns">
+          <button id="team-create-content-preset-btn" class="btn primary mini-test-btn" type="button" ${teamQuickPresetBusy ? "disabled" : ""}>
+            ${teamQuickPresetBusy ? "Membuat..." : "+ Buat Grup Konten"}
+          </button>
+          <button id="team-create-custom-group-btn" class="btn mini-test-btn" type="button">+ Grup Kustom</button>
+        </div>
+      </div>
+      <div class="team-groups-list">${groupsHtml}</div>
+    </div>
+  `;
+}
+
 function renderDesktopMiddleColumn(state: ManagerSnapshot, provider: ProviderInfo): string {
   let bodyHtml = "";
   if (desktopTab === "chats") {
     bodyHtml = renderDesktopChatsTab(state, desktopSearchQuery);
   } else if (desktopTab === "contacts") {
     bodyHtml = renderDesktopContactsTab(state, provider, desktopSearchQuery);
+  } else if (desktopTab === "teams") {
+    bodyHtml = renderDesktopTeamsTab(state, desktopSearchQuery);
   } else {
     bodyHtml = renderDesktopPoolsTab(state, desktopSearchQuery);
   }
@@ -2878,7 +3042,9 @@ function renderDesktopMiddleColumn(state: ManagerSnapshot, provider: ProviderInf
       ? t("搜索会话、AI 或群聊...")
       : desktopTab === "contacts"
         ? t("搜索平台、账号、代理...")
-        : t("搜索代理池或节点...");
+        : desktopTab === "teams"
+          ? "Cari Grup Tim atau nama agen..."
+          : t("搜索代理池或节点...");
 
   return `
     <section class="middle-column wx-middle-col">
@@ -5095,6 +5261,18 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ` : ""}
           ${cookieInfo ? `<div class="cookie-detail-box ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.detailText)}</span></div>` : ""}
           <div class="cookie-import-section">
+            ${
+              (modal.kind === "add" ? modal.providerId : currentAcc?.providerId) === "muse" && state.legacyWebkit
+                ? `<div class="muse-bigsur-tip-box">
+                    <div class="muse-bigsur-tip-title">Tips MacBook Pro 2013 (macOS Big Sur) — Login Muse Anti-Macet</div>
+                    <div class="muse-bigsur-tip-desc">Di Big Sur, tombol <strong>Continue</strong> di halaman login muse.ai bawaan WebView/Safari sering abu-abu (WebKit 14 terlalu tua). Login dulu di <strong>Chrome / Firefox</strong>, salin Cookie (Cookie-Editor JSON / Copy as cURL), lalu tempel di bawah agar langsung siap pakai:</div>
+                    <div class="muse-bigsur-tip-actions">
+                      <button id="modal-muse-open-chrome-btn" class="mini-btn primary-text" type="button" ${saving ? "disabled" : ""}>1. Buka muse.ai di Chrome</button>
+                      <button id="modal-paste-cookie-clip-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>2. Tempel Cookie dari Clipboard</button>
+                    </div>
+                  </div>`
+                : ""
+            }
             <label class="modal-desc" for="modal-cookie-import-input">${creating ? t("导入 Cookie（可选，支持从 Chrome 等浏览器登录后粘贴）") : t("导入 Cookie（支持从 Chrome 等浏览器登录后粘贴）")}</label>
             <textarea id="modal-cookie-import-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml("粘贴 Cookie 请求头（a=1; b=2）、Netscape cookies.txt 或浏览器导出的 JSON 数组...")}" ${saving ? "disabled" : ""}>${escapeHtml(modal.cookieDraft ?? "")}</textarea>
             ${creating ? `
@@ -6149,6 +6327,127 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   }
   if (modal.kind === "business-hub") {
     return renderBusinessHubModal(state, modalOverlayClass());
+  }
+  if (modal.kind === "media-preview") {
+    const pm = modal;
+    const approved = isMessageApproved(pm.msgId);
+    const pipe = pm.source === "group" && pm.groupId ? getGroupPipeline(pm.groupId) : null;
+    const nextStage =
+      pipe && pipe.currentStageIdx + 1 < pipe.stages.length
+        ? pipe.stages[pipe.currentStageIdx + 1]
+        : null;
+    const mediaPreviewHtml =
+      pm.media.length > 0
+        ? `<div class="preview-media-gallery">
+            ${pm.media
+              .map((m, idx) => {
+                if (m.kind === "video") {
+                  return `
+                    <div class="preview-media-card">
+                      <video class="preview-video-player" src="${escapeHtml(m.url)}" controls autoplay muted loop playsinline></video>
+                      <div class="preview-media-bar">
+                        <span>Video #${idx + 1}${m.name ? ` · ${escapeHtml(m.name)}` : ""}</span>
+                        <a class="mini-btn" href="${escapeHtml(m.url)}" download="${escapeHtml(m.name || `video_${idx + 1}.mp4`)}" target="_blank" rel="noopener noreferrer">Unduh Video ⬇</a>
+                      </div>
+                    </div>
+                  `;
+                }
+                if (m.kind === "image") {
+                  return `
+                    <div class="preview-media-card">
+                      <img class="preview-image-large" src="${escapeHtml(m.url)}" alt="${escapeHtml(m.name || `Gambar #${idx + 1}`)}" />
+                      <div class="preview-media-bar">
+                        <span>Gambar #${idx + 1}${m.name ? ` · ${escapeHtml(m.name)}` : ""}</span>
+                        <a class="mini-btn" href="${escapeHtml(m.url)}" download="${escapeHtml(m.name || `gambar_${idx + 1}.png`)}" target="_blank" rel="noopener noreferrer">Unduh Gambar ⬇</a>
+                      </div>
+                    </div>
+                  `;
+                }
+                return `<a class="group-media-file" href="${escapeHtml(m.url)}" target="_blank" rel="noopener noreferrer">📎 ${escapeHtml(m.name || "Lihat Lampiran")}</a>`;
+              })
+              .join("")}
+          </div>`
+        : "";
+    const revThumbsHtml =
+      pm.revisionAttachments.length > 0
+        ? `<div class="bh-ref-thumbs">
+            ${pm.revisionAttachments
+              .map((att, idx) => {
+                const isImg = (att.mimeType || "").toLowerCase().indexOf("image/") === 0;
+                return `
+                  <div class="bh-ref-thumb-item">
+                    ${isImg ? `<img class="bh-ref-thumb-img" src="data:${escapeHtml(att.mimeType)};base64,${escapeHtml(att.dataBase64)}" alt="${escapeHtml(att.name)}" />` : `<span class="bh-ref-thumb-file">📎</span>`}
+                    <span class="bh-ref-thumb-name">${escapeHtml(att.name)}</span>
+                    <button class="bh-ref-thumb-del" type="button" data-preview-del-att="${idx}">✕</button>
+                  </div>
+                `;
+              })
+              .join("")}
+          </div>`
+        : "";
+
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card dashboard-modal-card preview-studio-modal">
+          <div class="dash-head-row">
+            <div>
+              <div class="modal-title">
+                👁️ Studio Preview, Revisi &amp; ACC — ${escapeHtml(pm.senderName)}
+                ${approved ? `<span class="dash-status-pill ok" style="margin-left:8px;">✅ Sudah ACC</span>` : `<span class="dash-status-pill warn" style="margin-left:8px;">Menunggu Review Anda</span>`}
+              </div>
+              <div class="modal-desc">Cek hasil produksi di kiri (video/gambar/naskah). Jika belum sesuai, tulis koreksi &amp; unggah foto referensi di kanan untuk revisi; jika sudah cocok, klik ACC untuk simpan &amp; lanjut tahap berikutnya.</div>
+            </div>
+            <button id="modal-cancel-btn" class="btn" type="button" ${pm.submitting ? "disabled" : ""}>Tutup ✕</button>
+          </div>
+          <div class="preview-studio-grid">
+            <div class="preview-studio-left">
+              ${mediaPreviewHtml}
+              ${
+                pm.content.trim()
+                  ? `<div class="preview-text-box">
+                      <div class="preview-section-label">Hasil Teks / Naskah / Prompt</div>
+                      <div class="group-msg-text md-rendered">${renderMessageTextWithMentions(pm.content, [])}</div>
+                    </div>`
+                  : ""
+              }
+            </div>
+            <div class="preview-studio-right">
+              <div class="bh-panel">
+                <div class="bh-panel-title">1. Sudah Sesuai? ACC &amp; Lanjut</div>
+                <p class="bh-subtext">Hasil yang di-ACC otomatis disimpan ke Konteks Grup agar agen tahap berikutnya langsung membaca versi final Anda.</p>
+                <div class="preview-acc-actions">
+                  <button id="preview-acc-btn" class="btn primary" type="button" ${pm.submitting ? "disabled" : ""}>
+                    ${
+                      nextStage
+                        ? `✅ ACC &amp; Lanjut ke @${escapeHtml(nextStage.memberAlias)} →`
+                        : approved
+                          ? "✅ ACC Tersimpan (Simpan Ulang)"
+                          : "✅ ACC Hasil Ini"
+                    }
+                  </button>
+                  <button id="preview-to-autopost-btn" class="btn" type="button" ${pm.submitting ? "disabled" : ""}>📤 Kirim ke Auto-Post</button>
+                </div>
+              </div>
+
+              <div class="bh-panel">
+                <div class="bh-panel-title">2. Ingin Edit / Revisi Hasil Ini?</div>
+                <p class="bh-subtext">Tuliskan bagian yang ingin diubah + unggah foto/screenshot referensi (opsional) agar <strong>${escapeHtml(pm.senderName)}</strong> memperbaiki hasilnya sesuai keinginan Anda.</p>
+                <label class="bh-label" for="preview-revision-input">Catatan Koreksi / Arahan Revisi</label>
+                <textarea id="preview-revision-input" class="bh-textarea" rows="4" placeholder="Contoh: Buat pencahayaan lebih terang, ubah hook 3 detik pertama lebih menarik, sesuaikan warna &amp; komposisi dengan foto referensi yang saya lampirkan..." ${pm.submitting ? "disabled" : ""}>${escapeHtml(pm.revisionDraft)}</textarea>
+                <label class="bh-label" for="preview-revision-files">Lampirkan Foto Referensi Revisi (Opsional, maks 3)</label>
+                <input id="preview-revision-files" class="bh-input" type="file" accept="image/*,.pdf,.txt,.md" multiple ${pm.submitting ? "disabled" : ""} />
+                ${revThumbsHtml}
+                <div class="bh-actions-end" style="margin-top:8px;">
+                  <button id="preview-send-revision-btn" class="btn primary" type="button" ${pm.submitting ? "disabled" : ""}>
+                    ${pm.submitting ? "Mengirim Revisi..." : `🔄 Kirim Revisi ke ${escapeHtml(pm.senderName)}`}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
   }
   if (modal.kind === "cue-auth") {
     const cueModal = modal;
@@ -7330,6 +7629,15 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               const copyBtnHtml = msg.content.trim()
                 ? `<button class="mini-link-btn" data-copy-direct-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("复制")}</button>`
                 : "";
+              const directPreviewReviseHtml =
+                msg.status === "done" && (msg.content.trim() || mediaItems.length > 0)
+                  ? `<button class="mini-link-btn preview-action-pill" data-direct-preview-msg-id="${escapeHtml(msg.id)}" type="button">👁️ Preview${mediaItems.some((m) => m.kind === "video") ? " Video" : ""}</button>
+                     <button class="mini-link-btn" data-direct-revise-msg-id="${escapeHtml(msg.id)}" type="button">✏️ Revisi + Referensi</button>`
+                  : "";
+              const directActionStrip =
+                copyBtnHtml || directPreviewReviseHtml
+                  ? `${directPreviewReviseHtml}${copyBtnHtml}`
+                  : "";
               const metaParts = [
                 !isMobile ? `<span class="group-msg-name">${escapeHtml(cfg.displayName)}</span>` : "",
                 statusPill,
@@ -7348,7 +7656,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                       ${approvalHtml}
                       ${errHtml}
                     </div>
-                    ${copyBtnHtml ? `<div class="chat-msg-actions assistant">${copyBtnHtml}</div>` : ""}
+                    ${directActionStrip ? `<div class="chat-msg-actions assistant">${directActionStrip}</div>` : ""}
                   </div>
                 </div>
               `;
@@ -7929,11 +8237,17 @@ function renderNativeDirectStageCard(
           <div class="placeholder-title">${escapeHtml(localizeAccountAlias(acc.alias))}</div>
           ${authBadge}
         </div>
-        <div class="placeholder-desc">
-          ${tHtml("当前 macOS 系统内置 WebKit 版本较旧，无法正常渲染 muse.ai 网页。请先在 Chrome 或 Safari 中登录 muse.ai，然后粘贴完整 Cookie（推荐 Cookie-Editor 导出 JSON，或在开发者工具 Network 中 Copy as cURL）即可直接进入原生轻量对话。")}
+        <div class="muse-bigsur-guide">
+          <div class="muse-bigsur-tip-title">Login Cepat Muse Khusus MacBook Pro 2013 (macOS Big Sur)</div>
+          <div class="muse-bigsur-steps">
+            <div><strong>1.</strong> Klik tombol <strong>Buka muse.ai di Chrome / Browser Modern</strong> di bawah (jangan pakai Safari 14 / WebView bawaan Big Sur karena tombol <em>Continue</em> sering abu-abu / macet).</div>
+            <div><strong>2.</strong> Login akun Muse Anda di Chrome/Firefox, lalu salin Cookie lewat ekstensi <strong>Cookie-Editor → Export JSON</strong> (atau tekan <code>Cmd+Option+I</code> → Network → klik kanan request muse.ai → <strong>Copy as cURL</strong>).</div>
+            <div><strong>3.</strong> Kembali ke sini lalu klik <strong>Tempel dari Clipboard &amp; Verifikasi ⚡</strong> — akun Muse langsung aktif &amp; siap chat/generate video tanpa macet!</div>
+          </div>
         </div>
         <div class="cue-stage-actions">
-          <button id="muse-open-browser-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("打开浏览器登录 muse.ai")}</button>
+          <button id="muse-open-browser-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>1. Buka muse.ai di Chrome / Browser Modern</button>
+          <button id="muse-paste-verify-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : "2. Tempel dari Clipboard & Verifikasi ⚡"}</button>
         </div>
         <div class="cue-token-box">
           <div class="cue-token-head">
@@ -7941,7 +8255,7 @@ function renderNativeDirectStageCard(
           </div>
           <textarea id="muse-cookie-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml("粘贴 Cookie-Editor 导出的 JSON、DevTools 的 Copy as cURL，或完整 Cookie Header（需包含 HttpOnly 会话 Cookie）…")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(museCookieDraft)}</textarea>
           <div class="cue-stage-actions">
-            <button id="muse-import-cookie-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("验证并进入原生对话")}</button>
+            <button id="muse-import-cookie-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("验证并进入原生对话")}</button>
           </div>
         </div>
         <div class="cue-meta-rows">
@@ -8816,12 +9130,26 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                       .map(escapeHtml)
                       .join(" · @")}</div>`
                   : "";
+              const userMedia = msg.media ?? [];
+              const userMediaHtml =
+                userMedia.length > 0
+                  ? `<div class="direct-user-media">
+                      ${userMedia
+                        .map((m) =>
+                          m.kind === "image" && m.url
+                            ? `<img class="direct-user-img" src="${escapeHtml(m.url)}" alt="${escapeHtml(m.name || "Foto Referensi")}" loading="lazy" />`
+                            : `<span class="direct-user-file-chip">📎 ${escapeHtml(m.name || "Referensi")}</span>`
+                        )
+                        .join("")}
+                    </div>`
+                  : "";
               return `
                 ${timeDividerHtml}
                 <div class="group-msg user" data-msg-id="${escapeHtml(msg.id)}">
                   <div class="group-msg-user-col">
                     <div class="group-bubble user">
                       ${targetSummary}
+                      ${userMediaHtml}
                       <div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, memberAliases)}</div>
                       <div class="group-save-ctx-wrap">
                         <button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("复制消息")}" aria-label="${tHtml("复制消息")}" type="button">${ICON_COPY}</button>
@@ -8934,6 +9262,32 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                   `
                   : "";
 
+            const isApprovedMsg = isMessageApproved(msg.id);
+            const activePipeForMsg = getGroupPipeline(activeGroup.id);
+            const hasNextStageForMsg = Boolean(
+              activePipeForMsg &&
+                activePipeForMsg.currentStageIdx + 1 < activePipeForMsg.stages.length
+            );
+            const hasVideoMedia = mediaItems.some((m) => m.kind === "video");
+            const groupReviewBarHtml =
+              msg.status === "done" && (msg.content.trim() || mediaItems.length > 0)
+                ? `
+                  <div class="group-review-action-bar">
+                    <button class="review-chip-btn preview" data-group-preview-msg-id="${escapeHtml(msg.id)}" type="button">👁️ Preview${hasVideoMedia ? " Video" : ""} &amp; ACC</button>
+                    <button class="review-chip-btn revise" data-group-revise-msg-id="${escapeHtml(msg.id)}" type="button">✏️ Revisi + Foto</button>
+                    <button class="review-chip-btn acc ${isApprovedMsg ? "is-approved" : ""}" data-group-acc-msg-id="${escapeHtml(msg.id)}" type="button">
+                      ${
+                        isApprovedMsg
+                          ? "✅ Sudah ACC"
+                          : hasNextStageForMsg
+                            ? "✅ ACC &amp; Lanjut Tahap →"
+                            : "✅ ACC Hasil"
+                      }
+                    </button>
+                  </div>
+                `
+                : "";
+
             return `
               ${timeDividerHtml}
               <div class="group-msg assistant" data-msg-id="${escapeHtml(msg.id)}">
@@ -8946,6 +9300,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                     ${meta ? `<span class="group-provider-tag">${escapeHtml(meta.providerShort)}</span>` : ""}
                     ${msg.autoRoutedChannel ? `<span class="group-auto-pill" title="${tHtml("由渠道按剩余额度自动选号")}">${tHtml("自动选号")}</span>` : ""}
                     ${stagePill}
+                    ${isApprovedMsg ? `<span class="group-acc-badge">✅ ACC</span>` : ""}
                     ${statusPill}
                   </div>
                   <div class="group-bubble assistant ${msg.status === "needs_auth" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
@@ -8953,6 +9308,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                     ${authCard}
                     ${pinHoverAction}
                   </div>
+                  ${groupReviewBarHtml}
                 </div>
               </div>
             `;
@@ -9093,9 +9449,81 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     </div>
   `;
 
+  const activeGroupPipe = getGroupPipeline(activeGroup.id);
+  const pendingGroupAtts = groupAttachedFiles[activeGroup.id] ?? [];
+  const busyMemberKeySet = new Set(
+    activeGroup.messages
+      .filter(
+        (m) =>
+          m.role === "assistant" &&
+          m.sender &&
+          (m.status === "queued" || m.status === "sending" || m.status === "streaming")
+      )
+      .map((m) => `${m.sender!.providerId}:${m.sender!.uuid}`)
+  );
+  const standbyRosterHtml = `
+    <div class="group-standby-bar">
+      <span class="group-standby-label">${workflowMode === "parallel" ? "Mention &amp; Standby:" : "Anggota Grup:"}</span>
+      <div class="group-standby-chips">
+        ${memberEntries
+          .map((m) => {
+            const isBusy = busyMemberKeySet.has(`${m.key.providerId}:${m.key.uuid}`);
+            const roleRec = activeGroup.memberRoles.find((r) => sameAccountKey(r.member, m.key));
+            return `<button class="standby-mention-chip ${isBusy ? "busy" : "idle"}" data-quick-mention-alias="${escapeHtml(m.alias)}" data-quick-mention-provider="${escapeHtml(m.key.providerId)}" data-quick-mention-uuid="${escapeHtml(m.key.uuid)}" title="${escapeHtml(roleRec?.role || "Klik untuk @mention agen ini — agen lain membaca konteks & menunggu perintah")}" type="button">${isBusy ? "⚡" : "🟢"} @${escapeHtml(m.alias)} <span class="standby-state-txt">${isBusy ? "Bekerja" : "Standby"}</span></button>`;
+          })
+          .join("")}
+      </div>
+    </div>
+  `;
+  const pipelineBannerHtml = activeGroupPipe
+    ? (() => {
+        const curIdx = Math.min(activeGroupPipe.currentStageIdx, activeGroupPipe.stages.length - 1);
+        const curStage = activeGroupPipe.stages[curIdx];
+        const allApproved = activeGroupPipe.stages.every((st) => st.approved);
+        return `
+          <div class="group-pipeline-bar">
+            <div class="group-pipeline-steps">
+              ${activeGroupPipe.stages
+                .map((st, idx) => {
+                  const isCur = idx === curIdx && !allApproved;
+                  return `<button class="pipeline-step-pill ${st.approved ? "done" : isCur ? "active" : ""}" data-pipeline-run-stage="${idx}" title="Klik untuk menjalankan / mengulang ${escapeHtml(st.label)} (@${escapeHtml(st.memberAlias)})" type="button">${st.approved ? "✅" : isCur ? "▶" : "⏳"} ${escapeHtml(st.label)} (@${escapeHtml(st.memberAlias)})</button>`;
+                })
+                .join(`<span class="pipeline-arrow">→</span>`)}
+            </div>
+            <div class="group-pipeline-ops">
+              ${
+                !allApproved && curStage
+                  ? `<button class="mini-btn primary-text" data-pipeline-run-stage="${curIdx}" type="button">▶ Jalankan ${escapeHtml(curStage.label)}</button>`
+                  : `<button id="pipeline-go-autopost-btn" class="mini-btn primary-text" type="button">📤 Ke Hub Auto-Post →</button>`
+              }
+            </div>
+          </div>
+        `;
+      })()
+    : "";
+  const groupAttachPreviewHtml =
+    pendingGroupAtts.length > 0
+      ? `<div class="direct-attach-preview">
+          ${pendingGroupAtts
+            .map((att, idx) => {
+              const isImg = att.mimeType.toLowerCase().startsWith("image/");
+              return `
+                <div class="direct-attach-chip">
+                  ${isImg ? `<img class="direct-attach-thumb" src="data:${escapeHtml(att.mimeType)};base64,${escapeHtml(att.dataBase64)}" alt="${escapeHtml(att.name)}" />` : `<span class="direct-attach-icon">📎</span>`}
+                  <span class="direct-attach-name" title="${escapeHtml(att.name)}">${escapeHtml(att.name)}</span>
+                  <button class="direct-attach-del" data-group-remove-attach-idx="${idx}" type="button" title="Hapus lampiran">×</button>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>`
+      : "";
+
   return `
     <main class="group-chat-stage">
       ${isMobile ? mobileHeaderHtml : desktopHeaderHtml}
+      ${standbyRosterHtml}
+      ${pipelineBannerHtml}
       ${
         groupSearchOpen
           ? `<div class="chat-search-bar">
@@ -9113,7 +9541,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           <div class="wx-composer-toolbar">
             <div class="wx-toolbar-left">
               <div class="workflow-mode-group compact">
-                <button class="workflow-mode-btn ${workflowMode === "parallel" ? "active" : ""}" data-workflow-mode="parallel" type="button">${tHtml("并行")}</button>
+                <button class="workflow-mode-btn ${workflowMode === "parallel" ? "active" : ""}" data-workflow-mode="parallel" type="button" title="Perintah agen lewat @mention; agen lain membaca konteks &amp; menunggu perintah">Mention &amp; Standby</button>
                 <button class="workflow-mode-btn ${workflowMode === "review" ? "active" : ""}" data-workflow-mode="review" type="button">${tHtml("评审")}</button>
                 <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">${tHtml("接力")}</button>
               </div>
@@ -9160,7 +9588,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         <div class="group-workflow-bar">
           <div class="workflow-mode-group">
             <span class="workflow-label">${tHtml("模式")}</span>
-            <button class="workflow-mode-btn ${workflowMode === "parallel" ? "active" : ""}" data-workflow-mode="parallel" type="button">${tHtml("并行")}</button>
+            <button class="workflow-mode-btn ${workflowMode === "parallel" ? "active" : ""}" data-workflow-mode="parallel" type="button">Mention</button>
             <button class="workflow-mode-btn ${workflowMode === "review" ? "active" : ""}" data-workflow-mode="review" type="button">${tHtml("评审流")}</button>
             <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">${tHtml("A2A接力")}</button>
           </div>
@@ -9230,17 +9658,20 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         <div id="group-target-hint" class="group-composer-hint">${escapeHtml(targetHint)}</div>
         `
         }
+        ${groupAttachPreviewHtml}
         <div class="group-input-wrap">
           <div id="group-mention-menu" class="group-mention-menu" hidden></div>
           <div id="group-slash-menu" class="group-mention-menu slash-menu" hidden></div>
+          <input id="group-file-input" type="file" accept="image/*,.pdf,.txt,.md,.csv" multiple hidden />
           <div class="group-input-row">
+            <button id="group-attach-btn" class="btn direct-attach-btn" type="button" title="Lampirkan Foto Produk / Referensi (maks 3 file)" ${groupSending ? "disabled" : ""}>+</button>
             <button id="group-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("Prompt 快捷指令模板（输入 / 呼出）")}">${ICON_TEMPLATE}</button>
             <textarea
               id="group-chat-input"
               class="group-chat-input"
               rows="${isMobilePlatform(state.platform) ? 1 : 2}"
               maxlength="4000"
-              placeholder="${isMobilePlatform(state.platform) ? t("输入消息，@ 点名，/ 调出模板…") : t("输入消息，输入 @ 可点名成员，输入 / 可调出提示词模板（Enter 发送，Shift+Enter 换行）")}"
+              placeholder="${isMobilePlatform(state.platform) ? "Ketik perintah, @mention agen, + lampirkan foto..." : "Ketik perintah atau @mention agen (agen lain otomatis membaca & menunggu), klik + untuk foto referensi..."}"
             >${escapeHtml(draftVal)}</textarea>
             <button id="group-send-btn" class="btn primary group-send-btn" type="button" ${groupSending ? "disabled" : ""}>${groupSending ? t("发送中…") : t("发送")}</button>
           </div>
@@ -9263,6 +9694,7 @@ function render(): void {
     "modal-shortcut-input",
     "modal-group-name-input",
     "modal-group-context-input",
+    "preview-revision-input",
     "modal-skill-name-input",
     "modal-skill-desc-input",
     "modal-skill-content-input",
@@ -10428,7 +10860,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const gid = state.activeGroupId;
     if (!gid || groupSending) return;
     const raw = (groupDrafts[gid] ?? "").trim();
-    if (!raw) return;
+    const pendingAtts = (groupAttachedFiles[gid] ?? []).slice();
+    if (!raw && pendingAtts.length === 0) return;
+    const effectiveRaw = raw || "Tolong analisa dan kerjakan berdasarkan foto referensi terlampir.";
     const group = state.groupChats.find((g) => g.id === gid);
     const chosen = (groupTargets[gid] ?? []).filter((t) =>
       group?.members.some((m) => sameAccountKey(m, t))
@@ -10438,7 +10872,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       alias: resolveMemberMeta(state, m).alias,
       providerShort: memberProviderTag(m.providerId),
     }));
-    const inline = extractComposerAtMentions(raw, membersForMention);
+    const inline = extractComposerAtMentions(effectiveRaw, membersForMention);
     let chosenAutoChannels: string[] = [];
     if (!inline.isAll) {
       const explicitForConflict = inline.hasMention ? inline.targets : chosen;
@@ -10458,28 +10892,319 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     groupSending = true;
     forceChatScrollBottomKeys.add(`group:${gid}`);
     groupDrafts[gid] = "";
+    groupAttachedFiles[gid] = [];
     render();
     restoreScrollPosition();
     let ok = false;
     try {
       ok = await callCommand("send_group_message", {
         groupId: gid,
-        content: raw,
+        content: effectiveRaw,
         targetMembers: chosen.length > 0 ? chosen : null,
         autoChannels: chosenAutoChannels.length > 0 ? chosenAutoChannels : null,
+        attachments: pendingAtts.length > 0 ? pendingAtts : null,
       });
       if (ok) {
         forceChatScrollBottomKeys.add(`group:${gid}`);
       }
     } finally {
       groupSending = false;
-      if (!ok && !groupDrafts[gid]) {
-        groupDrafts[gid] = raw;
+      if (!ok) {
+        if (!groupDrafts[gid]) groupDrafts[gid] = raw;
+        if ((groupAttachedFiles[gid] ?? []).length === 0 && pendingAtts.length > 0) {
+          groupAttachedFiles[gid] = pendingAtts;
+        }
       }
       render();
       restoreScrollPosition();
     }
   };
+
+  // Group Chat Photo / Reference Attachments
+  document.querySelector("#group-attach-btn")?.addEventListener("click", () => {
+    document.querySelector<HTMLInputElement>("#group-file-input")?.click();
+  });
+  document.querySelector<HTMLInputElement>("#group-file-input")?.addEventListener("change", async (ev) => {
+    const gid = state.activeGroupId;
+    if (!gid) return;
+    const input = ev.currentTarget as HTMLInputElement;
+    groupAttachedFiles[gid] = await readFileListToAttachments(
+      input.files,
+      groupAttachedFiles[gid] ?? []
+    );
+    input.value = "";
+    rerenderPreservingScroll();
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-group-remove-attach-idx]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const gid = state.activeGroupId;
+      if (!gid) return;
+      const idx = Number(btn.dataset.groupRemoveAttachIdx ?? "-1");
+      const arr = groupAttachedFiles[gid] ?? [];
+      if (idx >= 0 && idx < arr.length) {
+        arr.splice(idx, 1);
+        groupAttachedFiles[gid] = arr;
+        rerenderPreservingScroll();
+      }
+    });
+  });
+
+  // Live Standby Roster quick @mention chips
+  document.querySelectorAll<HTMLButtonElement>("[data-quick-mention-alias]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const gid = state.activeGroupId;
+      const alias = btn.dataset.quickMentionAlias ?? "";
+      const pid = btn.dataset.quickMentionProvider ?? "";
+      const uuid = btn.dataset.quickMentionUuid ?? "";
+      if (!gid || !alias) return;
+      const cur = groupDrafts[gid] ?? "";
+      const mentionPrefix = `@${alias} `;
+      if (!cur.includes(`@${alias}`)) {
+        groupDrafts[gid] = cur ? `${mentionPrefix}${cur}` : mentionPrefix;
+      }
+      if (pid && uuid) {
+        groupTargets[gid] = [{ providerId: pid, uuid }];
+      }
+      rerenderPreservingScroll();
+      const inp = document.querySelector<HTMLTextAreaElement>("#group-chat-input");
+      if (inp) {
+        inp.focus();
+        inp.selectionStart = inp.selectionEnd = inp.value.length;
+      }
+    });
+  });
+
+  // Helper to dispatch a specific stage in a flexible HubGroupPipeline
+  const dispatchPipelineStage = async (gid: string, stageIdx: number) => {
+    const pipe = getGroupPipeline(gid);
+    if (!pipe || !pipe.stages[stageIdx] || groupSending) return;
+    const stage = pipe.stages[stageIdx];
+    pipe.currentStageIdx = stageIdx;
+    saveGroupPipeline(pipe);
+    const prompt = [
+      `@${stage.memberAlias} LANJUT ${stage.label.toUpperCase()} (${pipe.flowName})`,
+      stage.instruction,
+      ...(pipe.styleNote ? [`Arahan Gaya / Referensi: ${pipe.styleNote}`] : []),
+      "",
+      "Gunakan hasil tahap sebelumnya yang sudah di-ACC pada riwayat percakapan grup di atas sebagai dasar utama.",
+    ].join("\n");
+    groupSending = true;
+    forceChatScrollBottomKeys.add(`group:${gid}`);
+    rerenderPreservingScroll();
+    try {
+      await callCommand("send_group_message", {
+        groupId: gid,
+        content: prompt,
+        targetMembers: [stage.member],
+        autoChannels: null,
+        attachments: null,
+      });
+    } finally {
+      groupSending = false;
+      rerenderPreservingScroll();
+    }
+  };
+
+  document.querySelectorAll<HTMLButtonElement>("[data-pipeline-run-stage]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const gid = state.activeGroupId;
+      const idx = Number(btn.dataset.pipelineRunStage ?? "-1");
+      if (!gid || idx < 0) return;
+      void dispatchPipelineStage(gid, idx);
+    });
+  });
+
+  document.querySelector("#pipeline-go-autopost-btn")?.addEventListener("click", async () => {
+    setHubActiveTab("autopost");
+    await setModal({ kind: "business-hub" });
+  });
+
+  // Group Message Preview / Revisi / ACC buttons
+  document.querySelectorAll<HTMLButtonElement>("[data-group-preview-msg-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const gid = state.activeGroupId;
+      const mid = btn.dataset.groupPreviewMsgId;
+      if (!gid || !mid) return;
+      const group = state.groupChats.find((g) => g.id === gid);
+      const msg = group?.messages.find((m) => m.id === mid);
+      if (!msg) return;
+      const senderName = resolveGroupMessageSenderName(state, msg);
+      await setModal({
+        kind: "media-preview",
+        source: "group",
+        groupId: gid,
+        msgId: msg.id,
+        senderName,
+        senderKey: msg.sender ?? null,
+        content: msg.content,
+        media: msg.media ?? [],
+        revisionDraft: "",
+        revisionAttachments: [],
+      });
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-group-revise-msg-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const gid = state.activeGroupId;
+      const mid = btn.dataset.groupReviseMsgId;
+      if (!gid || !mid) return;
+      const group = state.groupChats.find((g) => g.id === gid);
+      const msg = group?.messages.find((m) => m.id === mid);
+      if (!msg) return;
+      const senderName = resolveGroupMessageSenderName(state, msg);
+      if (msg.sender) {
+        groupTargets[gid] = [msg.sender];
+      }
+      const snippet = msg.content.trim().slice(0, 120).replace(/\s+/g, " ");
+      groupDrafts[gid] = `@${senderName} Tolong revisi hasil sebelumnya${snippet ? ` ("${snippet}...")` : ""}: `;
+      rerenderPreservingScroll();
+      const inp = document.querySelector<HTMLTextAreaElement>("#group-chat-input");
+      if (inp) {
+        inp.focus();
+        inp.selectionStart = inp.selectionEnd = inp.value.length;
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-group-acc-msg-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const gid = state.activeGroupId;
+      const mid = btn.dataset.groupAccMsgId;
+      if (!gid || !mid) return;
+      const group = state.groupChats.find((g) => g.id === gid);
+      const msg = group?.messages.find((m) => m.id === mid);
+      if (!msg) return;
+      const senderName = resolveGroupMessageSenderName(state, msg);
+      const pipe = getGroupPipeline(gid);
+      const prevStageIdx = pipe ? pipe.currentStageIdx : undefined;
+      markMessageApproved(msg.id, gid, prevStageIdx);
+      const summaryEntry = `[ACC / DISETUJUI — @${senderName}]\n${msg.content.trim().slice(0, 1200)}${
+        (msg.media ?? []).length > 0
+          ? `\n(Media disetujui: ${(msg.media ?? []).map((m) => m.kind).join(", ")})`
+          : ""
+      }`;
+      await callCommand("append_group_shared_context", {
+        groupId: gid,
+        entry: summaryEntry,
+      });
+      const updatedPipe = getGroupPipeline(gid);
+      if (
+        updatedPipe &&
+        typeof prevStageIdx === "number" &&
+        prevStageIdx + 1 < updatedPipe.stages.length
+      ) {
+        await dispatchPipelineStage(gid, prevStageIdx + 1);
+      } else {
+        rerenderPreservingScroll();
+      }
+    });
+  });
+
+  // Grup Tim (teams) Tab Events
+  document.querySelector("#team-create-custom-group-btn")?.addEventListener("click", () => {
+    void openCreateGroupModal(state);
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-team-edit-group]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const gid = btn.dataset.teamEditGroup;
+      const g = state.groupChats.find((x) => x.id === gid);
+      if (g) void openEditGroupModal(g);
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-team-delete-group]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const gid = btn.dataset.teamDeleteGroup;
+      const g = state.groupChats.find((x) => x.id === gid);
+      if (g) void setModal({ kind: "delete-group", group: g });
+    });
+  });
+  document.querySelector("#team-create-content-preset-btn")?.addEventListener("click", async () => {
+    if (teamQuickPresetBusy) return;
+    const eligible = state.accounts.filter((a) => isAccountGroupEligible(state, a));
+    const exts = (state.externalAgents ?? []).map((e) => ({
+      providerId: e.kind === "local_cli" ? "cli" : "api",
+      uuid: e.id,
+      alias: e.name,
+      role: "Agen Eksternal (Riset & Strategi)",
+    }));
+    const pickedMembers: AccountKey[] = [];
+    const memberRoles: GroupMemberRole[] = [];
+    let museIdx = 0;
+    for (let i = 0; i < eligible.length && pickedMembers.length < 5; i++) {
+      const acc = eligible[i];
+      const pool = inferAccountPoolRole(state, acc, acc.providerId === "muse" ? museIdx++ : 99);
+      if (pool === "publisher") continue;
+      const key: AccountKey = { providerId: acc.providerId, uuid: acc.uuid };
+      pickedMembers.push(key);
+      const roleDesc =
+        pool === "muse_video"
+          ? "Generator Video: Buat video 9:16 / visual sesuai naskah & referensi foto yang disetujui di grup."
+          : pool === "google_pro"
+            ? "Riset & Desain Visual: Riset tren, bedah referensi gambar, & buat konsep mockup/storyboard."
+            : "Penulis Script & Copywriting: Buat ide konten, hook 3 detik, naskah, caption & hashtag SEO.";
+      memberRoles.push({ member: key, role: roleDesc });
+    }
+    for (let i = 0; i < exts.length && pickedMembers.length < 5; i++) {
+      const mk: AccountKey = { providerId: exts[i].providerId, uuid: exts[i].uuid };
+      pickedMembers.push(mk);
+      memberRoles.push({ member: mk, role: exts[i].role });
+    }
+    if (pickedMembers.length === 0) {
+      await openCreateGroupModal(state);
+      return;
+    }
+    teamQuickPresetBusy = true;
+    rerenderPreservingScroll();
+    try {
+      const existingNames = new Set(state.groupChats.map((g) => g.name));
+      let groupName = "Grup Konten";
+      let n = 2;
+      while (existingNames.has(groupName)) {
+        groupName = `Grup Konten #${n++}`;
+      }
+      let nextSnap = await invoke<ManagerSnapshot>("create_group_chat", {
+        name: groupName,
+        members: pickedMembers,
+      });
+      const created =
+        nextSnap.groupChats.find((g) => g.name === groupName) ||
+        nextSnap.groupChats[nextSnap.groupChats.length - 1];
+      if (created) {
+        nextSnap = await invoke<ManagerSnapshot>("update_group_workflow", {
+          groupId: created.id,
+          workflowMode: "parallel",
+          maxRelayHops: 2,
+        });
+        nextSnap = await invoke<ManagerSnapshot>("update_group_knowledge", {
+          groupId: created.id,
+          sharedContext:
+            "Aturan Grup Konten (Mention & Standby): Hanya agen yang di-@mention yang membalas perintah terbaru. Agen lain membaca seluruh riwayat percakapan grup sebagai konteks bersama dan menunggu perintah berikutnya.",
+          sharedSkills: [
+            {
+              id: "skill-team-standby",
+              name: "Kolaborasi Tim Konten",
+              description: "Lanjutkan hasil agen sebelumnya secara konsisten",
+              content:
+                "Selalu baca riwayat percakapan grup dan hasil [ACC] dari agen sebelumnya sebelum menjawab. Gunakan bahasa Indonesia yang natural dan siap pakai.",
+              enabled: true,
+            },
+          ],
+          memberRoles,
+        });
+        snapshot = nextSnap;
+        viewMode = "groups";
+        await callCommand("select_group_chat", { groupId: created.id });
+      }
+    } catch {
+      // ignore error; handled by snapshot notice
+    } finally {
+      teamQuickPresetBusy = false;
+      rerenderPreservingScroll();
+    }
+  });
 
   const bindSlashTemplateMenu = (
     inputEl: HTMLTextAreaElement | null,
@@ -12509,6 +13234,50 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       });
     });
+    document.querySelectorAll<HTMLButtonElement>("[data-direct-preview-msg-id]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const mid = btn.dataset.directPreviewMsgId;
+        const chat = (state.cueDirectChats ?? []).find(
+          (c) => (c.providerId ?? "cue") === activeDirectPid && c.accountUuid === activeCueUuid
+        );
+        const msg = chat?.messages.find((m) => m.id === mid);
+        if (!msg) return;
+        const acc = state.accounts.find(
+          (a) => a.providerId === activeDirectPid && a.uuid === activeCueUuid
+        );
+        await setModal({
+          kind: "media-preview",
+          source: "direct",
+          providerId: activeDirectPid,
+          accountUuid: activeCueUuid,
+          msgId: msg.id,
+          senderName: acc?.alias || activeDirectPid,
+          senderKey: { providerId: activeDirectPid, uuid: activeCueUuid },
+          content: msg.content,
+          media: msg.media ?? [],
+          revisionDraft: "",
+          revisionAttachments: [],
+        });
+      });
+    });
+    document.querySelectorAll<HTMLButtonElement>("[data-direct-revise-msg-id]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mid = btn.dataset.directReviseMsgId;
+        const chat = (state.cueDirectChats ?? []).find(
+          (c) => (c.providerId ?? "cue") === activeDirectPid && c.accountUuid === activeCueUuid
+        );
+        const msg = chat?.messages.find((m) => m.id === mid);
+        if (!msg) return;
+        const snip = msg.content.trim().slice(0, 120).replace(/\s+/g, " ");
+        cueDirectDrafts[activeDraftKey] = `Tolong revisi / perbaiki hasil sebelumnya${snip ? ` ("${snip}...")` : ""} dengan arahan berikut (saya bisa lampirkan foto referensi di tombol +): `;
+        rerenderPreservingScroll();
+        const inp = document.querySelector<HTMLTextAreaElement>("#direct-chat-input");
+        if (inp) {
+          inp.focus();
+          inp.selectionStart = inp.selectionEnd = inp.value.length;
+        }
+      });
+    });
     document.querySelector("#ext-direct-edit-btn")?.addEventListener("click", async () => {
       if (activeDirectTarget.externalAgent) {
         await openExternalAgentsModal(activeDirectTarget.externalAgent);
@@ -12930,6 +13699,34 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     document.querySelector("#muse-open-browser-btn")?.addEventListener("click", () => {
       void callCommand("open_official_site", { providerId: "muse" });
+    });
+
+    document.querySelector("#muse-paste-verify-btn")?.addEventListener("click", () => {
+      void runCueStageAction(async () => {
+        let clipText = "";
+        try {
+          clipText = await invoke<string>("read_clipboard_text");
+        } catch {
+          try {
+            clipText = await navigator.clipboard.readText();
+          } catch {
+            clipText = "";
+          }
+        }
+        const raw = (clipText || museCookieDraft).trim();
+        if (!raw) {
+          throw new Error(
+            "Clipboard kosong. Salin dulu Cookie muse.ai dari Chrome (Cookie-Editor Export JSON atau Copy as cURL) lalu klik lagi."
+          );
+        }
+        museCookieDraft = raw;
+        snapshot = await invoke<ManagerSnapshot>("import_account_cookies", {
+          providerId: "muse",
+          uuid: activeCueUuid,
+          rawCookies: raw,
+        });
+        museCookieDraft = "";
+      });
     });
 
     const museCookieInput = document.querySelector<HTMLTextAreaElement>("#muse-cookie-input");
@@ -13875,6 +14672,30 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelector("#modal-muse-open-chrome-btn")?.addEventListener("click", () => {
+    void callCommand("open_official_site", { providerId: "muse" });
+  });
+  document.querySelector("#modal-paste-cookie-clip-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "add" && modal.kind !== "rename") return;
+    let clipText = "";
+    try {
+      clipText = await invoke<string>("read_clipboard_text");
+    } catch {
+      try {
+        clipText = await navigator.clipboard.readText();
+      } catch {
+        clipText = "";
+      }
+    }
+    if (clipText.trim()) {
+      modal.cookieDraft = clipText.trim();
+      modal.error = undefined;
+      render();
+    } else {
+      modal.error = "Clipboard kosong. Salin Cookie muse.ai dari Chrome terlebih dahulu.";
+      render();
+    }
+  });
   document.querySelector<HTMLTextAreaElement>("#modal-cookie-import-input")?.addEventListener("input", (ev) => {
     if (modal.kind === "add" || modal.kind === "rename") {
       modal.cookieDraft = (ev.currentTarget as HTMLTextAreaElement).value;
@@ -14827,6 +15648,125 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           }
         }
       },
+    });
+  }
+
+  if (modal.kind === "media-preview") {
+    const pm = modal;
+    document.querySelector<HTMLTextAreaElement>("#preview-revision-input")?.addEventListener("input", (ev) => {
+      pm.revisionDraft = (ev.target as HTMLTextAreaElement).value;
+    });
+    document.querySelector<HTMLInputElement>("#preview-revision-files")?.addEventListener("change", async (ev) => {
+      const input = ev.currentTarget as HTMLInputElement;
+      pm.revisionAttachments = await readFileListToAttachments(
+        input.files,
+        pm.revisionAttachments
+      );
+      input.value = "";
+      rerenderPreservingScroll();
+    });
+    document.querySelectorAll<HTMLButtonElement>("[data-preview-del-att]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.previewDelAtt ?? "-1");
+        if (idx >= 0 && idx < pm.revisionAttachments.length) {
+          pm.revisionAttachments.splice(idx, 1);
+          rerenderPreservingScroll();
+        }
+      });
+    });
+
+    document.querySelector("#preview-acc-btn")?.addEventListener("click", async () => {
+      if (pm.submitting) return;
+      pm.submitting = true;
+      rerenderPreservingScroll();
+      try {
+        if (pm.source === "group" && pm.groupId) {
+          const gid = pm.groupId;
+          const pipe = getGroupPipeline(gid);
+          const prevStageIdx = pipe ? pipe.currentStageIdx : undefined;
+          markMessageApproved(pm.msgId, gid, prevStageIdx);
+          const summaryEntry = `[ACC / DISETUJUI — @${pm.senderName}]\n${pm.content.trim().slice(0, 1200)}${
+            pm.media.length > 0
+              ? `\n(Media disetujui: ${pm.media.map((m) => m.kind).join(", ")})`
+              : ""
+          }`;
+          await callCommand("append_group_shared_context", {
+            groupId: gid,
+            entry: summaryEntry,
+          });
+          await setModal({ kind: "none" });
+          const updatedPipe = getGroupPipeline(gid);
+          if (
+            updatedPipe &&
+            typeof prevStageIdx === "number" &&
+            prevStageIdx + 1 < updatedPipe.stages.length
+          ) {
+            await dispatchPipelineStage(gid, prevStageIdx + 1);
+          }
+        } else {
+          markMessageApproved(pm.msgId);
+          await setModal({ kind: "none" });
+        }
+      } finally {
+        pm.submitting = false;
+      }
+    });
+
+    document.querySelector("#preview-to-autopost-btn")?.addEventListener("click", async () => {
+      const firstLine = pm.content.trim().split("\n")[0] || `Konten ACC dari ${pm.senderName}`;
+      addContentToAutoPostQueue(firstLine.slice(0, 90), pm.content.trim() || firstLine);
+      await setModal({ kind: "business-hub" });
+    });
+
+    document.querySelector("#preview-send-revision-btn")?.addEventListener("click", async () => {
+      if (pm.submitting) return;
+      const revText = pm.revisionDraft.trim();
+      if (!revText && pm.revisionAttachments.length === 0) {
+        const inp = document.querySelector<HTMLTextAreaElement>("#preview-revision-input");
+        inp?.focus();
+        return;
+      }
+      const prevSnippet = pm.content.trim().slice(0, 220).replace(/\s+/g, " ");
+      const fullRevPrompt = [
+        pm.source === "group" ? `@${pm.senderName} REVISI / PERBAIKI HASIL SEBELUMNYA` : "REVISI / PERBAIKI HASIL SEBELUMNYA",
+        ...(prevSnippet ? [`Ringkasan hasil pertama: "${prevSnippet}..."`] : []),
+        `Arahan koreksi user: ${revText || "Samakan visual & gaya dengan foto referensi yang dilampirkan."}`,
+        ...(pm.revisionAttachments.length > 0
+          ? [`Foto referensi revisi terlampir: ${pm.revisionAttachments.map((a) => a.name).join(", ")}`]
+          : []),
+      ].join("\n");
+
+      pm.submitting = true;
+      rerenderPreservingScroll();
+      const atts = pm.revisionAttachments.slice();
+      try {
+        if (pm.source === "group" && pm.groupId) {
+          const gid = pm.groupId;
+          await setModal({ kind: "none" });
+          forceChatScrollBottomKeys.add(`group:${gid}`);
+          await callCommand("send_group_message", {
+            groupId: gid,
+            content: fullRevPrompt,
+            targetMembers: pm.senderKey ? [pm.senderKey] : null,
+            autoChannels: null,
+            attachments: atts.length > 0 ? atts : null,
+          });
+        } else if (pm.providerId && pm.accountUuid) {
+          const pid = pm.providerId;
+          const uid = pm.accountUuid;
+          await setModal({ kind: "none" });
+          const nextSnap = await invoke<ManagerSnapshot>("send_direct_message", {
+            providerId: pid,
+            uuid: uid,
+            content: fullRevPrompt,
+            attachments: atts.length > 0 ? atts : null,
+          });
+          snapshot = nextSnap;
+          rerenderPreservingScroll();
+        }
+      } finally {
+        pm.submitting = false;
+      }
     });
   }
 

@@ -1546,13 +1546,25 @@ async fn send_group_message(
   content: String,
   target_members: Option<Vec<AccountKey>>,
   auto_channels: Option<Vec<String>>,
+  attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以发送群聊消息".to_string());
   }
   mgr
-    .send_group_message(&app, group_id, content, target_members, auto_channels)
+    .send_group_message(&app, group_id, content, target_members, auto_channels, attachments)
     .await
+}
+
+#[tauri::command]
+async fn read_clipboard_text(
+  app: AppHandle,
+  webview: tauri::Webview,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取剪贴板".to_string());
+  }
+  platform::read_system_clipboard_text(&app).await
 }
 
 #[tauri::command]
@@ -2140,6 +2152,7 @@ pub fn run() {
       update_group_chat,
       delete_group_chat,
       send_group_message,
+      read_clipboard_text,
       retry_group_message,
       sync_group_message_reply,
       clear_group_messages,

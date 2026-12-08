@@ -203,8 +203,11 @@ jobs:
           ### Highlights
           - \`LSMinimumSystemVersion\` lowered to **11.0** and compiled natively on Intel \`x86_64-apple-darwin\` with \`MACOSX_DEPLOYMENT_TARGET=11.0\`
           - Full macOS 11–13 compatibility layer for macOS 14-only WebKit/Network APIs (\`dataStoreForIdentifier:\`, \`removeDataStoreForIdentifier:\`, \`setProxyConfigurations:\`, \`setCookies:completionHandler:\`, \`nw_proxy_config_*\`) with isolated non-persistent WebKit stores & per-account on-disk cookie persistence
-          - Safari 14 / Big Sur WKWebView frontend compatibility (\`safari14\` Vite target, \`Object.hasOwn\` and CSS \`inset\` fixes)
-          - Full **Bahasa Indonesia & English** UI (no Chinese default), **WireGuard \`.conf\` & VPN/Proxy** support, plus expanded per-account timezone quick presets (**USA, Canada, Japan, Indonesia, Singapore, UK, Germany, Australia, UTC**)
+          - Safari 14 / Big Sur WKWebView frontend compatibility (\`safari14\` Vite target, \`BroadcastChannel\`/\`AbortSignal\`/\`Object.hasOwn\` polyfills, CSS \`@layer\` unwrap)
+          - **Muse Anti-Macet Big Sur**: Automatically opens Chrome/Firefox/Brave for \`muse.ai\` login (avoiding Safari 14's greyed-out Continue button) + 1-click **Tempel dari Clipboard & Verifikasi ⚡**
+          - **Studio Preview, Revisi + Foto Referensi & ACC**: Preview generated videos/images/scripts before approving, attach product/reference photos in Group Chat & all Hub Bisnis workflows (Alur Bisnis, Affiliate Video, Multi-Muse Listing), revise repeatedly, then click **ACC & Lanjut Tahap Berikutnya**
+          - **Menu Baru \`Grup Tim\` (Mention & Standby)**: Create agent team groups (e.g. *Grup Konten*), command specific agents via \`@mention\` while all other agents read shared group history and wait on standby
+          - Full **Bahasa Indonesia & English** UI, **WireGuard \`.conf\` & VPN/Proxy** support, plus expanded per-account timezone quick presets (**USA, Canada, Japan, Indonesia, Singapore, UK, Germany, Australia, UTC**)
 
           ### Installation on macOS 11 Big Sur
           1. Download **\`${DMG_NAME}\`** below and open it.

@@ -2172,6 +2172,7 @@ struct GroupAttachment {
   filename: String,
   mime_type: String,
   content: String,
+  is_base64: bool,
 }
 
 #[cfg(desktop)]
@@ -2180,12 +2181,14 @@ fn build_group_attach_file_js(adapter: &SiteAdapterConfig, attachment: &GroupAtt
   let name_json = serde_json::to_string(&attachment.filename).unwrap_or_else(|_| "\"draft.md\"".to_string());
   let mime_json = serde_json::to_string(&attachment.mime_type).unwrap_or_else(|_| "\"text/markdown\"".to_string());
   let content_json = serde_json::to_string(&attachment.content).unwrap_or_else(|_| "\"\"".to_string());
+  let is_b64_js = if attachment.is_base64 { "true" } else { "false" };
   r#"(() => {
   try {
     const adapter = __ADAPTER__;
     const fileName = __FILENAME__;
     const mimeType = __MIME__;
     const content = __CONTENT__;
+    const isBase64 = __IS_BASE64__;
 
     const isVisibleEl = (el, minW = 16, minH = 12) => {
       if (!el || !el.isConnected) return false;
@@ -2222,14 +2225,24 @@ fn build_group_attach_file_js(adapter: &SiteAdapterConfig, attachment: &GroupAtt
       composer = fb[0] || null;
     }
 
-    const file = new File([content], fileName, { type: mimeType });
+    let filePart = content;
+    if (isBase64) {
+      const rawBin = atob(content);
+      const bytes = new Uint8Array(rawBin.length);
+      for (let i = 0; i < rawBin.length; i++) {
+        bytes[i] = rawBin.charCodeAt(i);
+      }
+      filePart = bytes;
+    }
+    const file = new File([filePart], fileName, { type: mimeType });
     const dt = new DataTransfer();
     dt.items.add(file);
+    const isImageFile = String(mimeType || '').toLowerCase().startsWith('image/');
 
     const fileInputs = Array.from(document.querySelectorAll('input[type="file"]')).filter((inp) => {
       if (inp.disabled) return false;
       const acc = (inp.getAttribute('accept') || '').toLowerCase();
-      if (acc && /(?:image|audio|video)\//.test(acc) && !/(?:\.md|\.txt|text\/|application\/|\*)/.test(acc)) {
+      if (!isImageFile && acc && /(?:image|audio|video)\//.test(acc) && !/(?:\.md|\.txt|text\/|application\/|\*)/.test(acc)) {
         return false;
       }
       return true;
@@ -2285,6 +2298,7 @@ fn build_group_attach_file_js(adapter: &SiteAdapterConfig, attachment: &GroupAtt
     .replace("__FILENAME__", &name_json)
     .replace("__MIME__", &mime_json)
     .replace("__CONTENT__", &content_json)
+    .replace("__IS_BASE64__", is_b64_js)
 }
 
 #[cfg(desktop)]
@@ -16280,7 +16294,7 @@ impl SessionManager {
     #[cfg(desktop)]
     {
       let _ = app;
-      platform::open_external_browser(&homepage)?;
+      platform::open_external_browser_prefer_modern(&homepage)?;
     }
     #[cfg(mobile)]
     {
@@ -21781,14 +21795,46 @@ impl SessionManager {
     content: String,
     target_members: Option<Vec<AccountKey>>,
     auto_channels: Option<Vec<String>>,
+    attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
   ) -> Result<ManagerSnapshot, String> {
       let trimmed = content.trim().to_string();
-      if trimmed.is_empty() {
+      let upload_atts = attachments.unwrap_or_default();
+      if upload_atts.len() > 3 {
+        return Err("单次最多附加 3 个文件".to_string());
+      }
+      let mut user_media: Vec<GroupMediaAttachment> = Vec::with_capacity(upload_atts.len());
+      for att in &upload_atts {
+        if att.data_base64.len() > 14_000_000 {
+          return Err(format!("文件「{}」体积超过 10MB 限制", att.name));
+        }
+        let is_img = att.mime_type.trim().to_ascii_lowercase().starts_with("image/");
+        if is_img && att.data_base64.len() <= 450_000 {
+          user_media.push(GroupMediaAttachment {
+            kind: "image".to_string(),
+            url: format!("data:{};base64,{}", att.mime_type.trim(), att.data_base64.trim()),
+            mime_type: Some(att.mime_type.clone()),
+            name: Some(att.name.clone()),
+          });
+        } else {
+          user_media.push(GroupMediaAttachment {
+            kind: "file".to_string(),
+            url: String::new(),
+            mime_type: Some(att.mime_type.clone()),
+            name: Some(att.name.clone()),
+          });
+        }
+      }
+      if trimmed.is_empty() && upload_atts.is_empty() {
         return Err("发送内容不能为空".to_string());
       }
       if trimmed.chars().count() > 4000 {
         return Err("单条群聊消息不能超过 4000 字".to_string());
       }
+      let effective_text = if trimmed.is_empty() {
+        "请结合附带的参考图片/文件进行分析与创作。".to_string()
+      } else {
+        trimmed.clone()
+      };
 
       let (snap, user_msg_id, workflow_mode, dispatch_jobs) = {
         let mut locked = self.inner.lock().await;
@@ -21811,7 +21857,7 @@ impl SessionManager {
         let target_accounts = Self::resolve_group_dispatch_targets_locked(
           &mut locked,
           &group_id,
-          &trimmed,
+          &effective_text,
           &eligible_members,
           target_members,
           auto_channels,
@@ -21827,7 +21873,7 @@ impl SessionManager {
           role: "user".to_string(),
           sender: None,
           sender_name: "我".to_string(),
-          content: trimmed.clone(),
+          content: effective_text.clone(),
           created_at_ms: ts,
           status: GroupReplyStatus::Done,
           targets: target_keys,
@@ -21835,7 +21881,7 @@ impl SessionManager {
           stage_label: None,
           hop_depth: 0,
           auto_routed_channel: None,
-          media: Vec::new(),
+          media: user_media,
           pending_approval: None,
           remote_id: None,
         });
@@ -21891,6 +21937,7 @@ impl SessionManager {
       };
 
       self.emit_snapshot(app, &snap);
+      let shared_uploads = Arc::new(upload_atts);
 
       match workflow_mode {
         GroupWorkflowMode::Review if dispatch_jobs.len() >= 2 => {
@@ -21898,10 +21945,11 @@ impl SessionManager {
           let app_handle = app.clone();
           let gid = group_id.clone();
           let uid = user_msg_id.clone();
-          let raw_content = trimmed.clone();
+          let raw_content = effective_text.clone();
+          let uploads = Arc::clone(&shared_uploads);
           tauri::async_runtime::spawn(async move {
             mgr
-              .run_group_review_pipeline(app_handle, gid, uid, raw_content, dispatch_jobs)
+              .run_group_review_pipeline(app_handle, gid, uid, raw_content, dispatch_jobs, uploads)
               .await;
           });
         }
@@ -21913,8 +21961,9 @@ impl SessionManager {
             let app_handle = app.clone();
             let gid = group_id.clone();
             let uid = user_msg_id.clone();
-            let raw_content = trimmed.clone();
+            let raw_content = effective_text.clone();
             let visited = initial_visited.clone();
+            let uploads = Arc::clone(&shared_uploads);
             tauri::async_runtime::spawn(async move {
               if order_idx > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis((order_idx as u64) * 40))
@@ -21930,6 +21979,7 @@ impl SessionManager {
                   raw_content,
                   0,
                   visited,
+                  uploads,
                 )
                 .await;
             });
@@ -21941,7 +21991,8 @@ impl SessionManager {
             let app_handle = app.clone();
             let gid = group_id.clone();
             let uid = user_msg_id.clone();
-            let raw_content = trimmed.clone();
+            let raw_content = effective_text.clone();
+            let uploads = Arc::clone(&shared_uploads);
             tauri::async_runtime::spawn(async move {
               if order_idx > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis((order_idx as u64) * 40))
@@ -21958,6 +22009,7 @@ impl SessionManager {
                   stage_label.as_deref(),
                   None,
                   None,
+                  &uploads,
                   0,
                   auto_ch.as_ref(),
                 )
@@ -21982,6 +22034,7 @@ impl SessionManager {
     stage_instruction: Option<&str>,
     fallback_stage_instruction: Option<&str>,
     attachment: Option<&GroupAttachment>,
+    upload_attachments: &[crate::protocol_client::DirectUploadAttachment],
     hop_depth: u8,
     auto_channel: Option<&ProviderId>,
   ) -> Option<(AccountKey, String)> {
@@ -21996,6 +22049,7 @@ impl SessionManager {
         stage_instruction,
         fallback_stage_instruction,
         attachment,
+        upload_attachments,
         hop_depth,
       )
       .await
@@ -22088,6 +22142,7 @@ impl SessionManager {
           stage_instruction,
           fallback_stage_instruction,
           attachment,
+          upload_attachments,
           hop_depth,
         )
         .await
@@ -22221,6 +22276,7 @@ impl SessionManager {
             stage_label.as_deref(),
             None,
             None,
+            &[],
             hop_depth,
             auto_ch.as_ref(),
           )
@@ -23082,6 +23138,75 @@ impl SessionManager {
       skill_lines
     };
 
+    let mut cutoff = group
+      .messages
+      .iter()
+      .position(|m| m.id == msg_id)
+      .unwrap_or(group.messages.len());
+    if group.workflow_mode == GroupWorkflowMode::Review && stage_clean.is_some() {
+      if let Some(user_pos) = group.messages.iter().position(|m| m.id == user_msg_id) {
+        cutoff = cutoff.min(user_pos);
+      }
+    }
+    let history_lines = group.messages[..cutoff]
+      .iter()
+      .rev()
+      .filter(|m| {
+        m.id != user_msg_id
+          && m.status == GroupReplyStatus::Done
+          && (!m.content.trim().is_empty() || !m.media.is_empty())
+      })
+      .filter_map(|m| {
+        let media_note = if m.media.is_empty() {
+          String::new()
+        } else {
+          let v_cnt = m.media.iter().filter(|a| a.kind == "video").count();
+          let i_cnt = m.media.iter().filter(|a| a.kind == "image").count();
+          let f_cnt = m.media.len().saturating_sub(v_cnt + i_cnt);
+          let mut parts = Vec::new();
+          if v_cnt > 0 {
+            parts.push(format!("{v_cnt} video"));
+          }
+          if i_cnt > 0 {
+            parts.push(format!("{i_cnt} gambar"));
+          }
+          if f_cnt > 0 {
+            parts.push(format!("{f_cnt} file"));
+          }
+          format!(" [Media: {}]", parts.join(", "))
+        };
+        if m.role == "user" {
+          let q = Self::strip_routing_mentions(&m.content, &member_pairs);
+          let snip: String = q.trim().chars().take(240).collect();
+          if snip.is_empty() && media_note.is_empty() {
+            None
+          } else {
+            Some(format!("- User: {snip}{media_note}"))
+          }
+        } else {
+          let snip = Self::sanitize_history_assistant_text(&m.content).unwrap_or_default();
+          if snip.is_empty() && media_note.is_empty() {
+            return None;
+          }
+          let raw_speaker = m
+            .sender
+            .as_ref()
+            .and_then(|sk| Self::resolve_member_alias_locked(&locked, sk))
+            .unwrap_or_else(|| m.sender_name.clone());
+          let label = if is_hark || raw_speaker.contains('@') {
+            "已知参考".to_string()
+          } else {
+            format!("@{raw_speaker}")
+          };
+          Some(format!("- {label}: {snip}{media_note}"))
+        }
+      })
+      .take(8)
+      .collect::<Vec<_>>()
+      .into_iter()
+      .rev()
+      .collect::<Vec<_>>();
+
     let is_webview_parallel = !member_key.provider_id.is_external()
       && group.workflow_mode == GroupWorkflowMode::Parallel
       && stage_clean.is_none();
@@ -23111,7 +23236,15 @@ impl SessionManager {
         }
       }
 
-      if sys_sections.is_empty() {
+      let mut user_parts: Vec<String> = Vec::new();
+      if !history_lines.is_empty() {
+        user_parts.push(format!(
+          "[Riwayat Percakapan Grup / Konteks Agen Lain]\n{}",
+          history_lines.join("\n")
+        ));
+      }
+
+      if sys_sections.is_empty() && user_parts.is_empty() {
         return Some((
           String::new(),
           clean_question.clone(),
@@ -23120,55 +23253,16 @@ impl SessionManager {
         ));
       }
 
+      user_parts.push(format!("Perintah / Pertanyaan Terbaru:\n{clean_question}"));
       let system_section = sys_sections.join("\n\n");
-      let user_section = format!("问题：\n{clean_question}");
-      let full_prompt = format!("{system_section}\n\n{user_section}");
+      let user_section = user_parts.join("\n\n");
+      let full_prompt = if system_section.is_empty() {
+        user_section.clone()
+      } else {
+        format!("{system_section}\n\n{user_section}")
+      };
       return Some((system_section, user_section, full_prompt, fingerprint));
     }
-
-    let mut cutoff = group
-      .messages
-      .iter()
-      .position(|m| m.id == msg_id)
-      .unwrap_or(group.messages.len());
-    if group.workflow_mode == GroupWorkflowMode::Review && stage_clean.is_some() {
-      if let Some(user_pos) = group.messages.iter().position(|m| m.id == user_msg_id) {
-        cutoff = cutoff.min(user_pos);
-      }
-    }
-    let history_lines = group.messages[..cutoff]
-      .iter()
-      .rev()
-      .filter(|m| m.id != user_msg_id && m.status == GroupReplyStatus::Done && !m.content.trim().is_empty())
-      .filter_map(|m| {
-        if m.role == "user" {
-          let q = Self::strip_routing_mentions(&m.content, &member_pairs);
-          let snip: String = q.trim().chars().take(200).collect();
-          if snip.is_empty() {
-            None
-          } else {
-            Some(format!("- 提问: {snip}"))
-          }
-        } else {
-          let snip = Self::sanitize_history_assistant_text(&m.content)?;
-          let raw_speaker = m
-            .sender
-            .as_ref()
-            .and_then(|sk| Self::resolve_member_alias_locked(&locked, sk))
-            .unwrap_or_else(|| m.sender_name.clone());
-          let label = if is_hark || raw_speaker.contains('@') {
-            "已知参考".to_string()
-          } else {
-            format!("参考（{raw_speaker}）")
-          };
-          Some(format!("- {label}: {snip}"))
-        }
-      })
-      .take(6)
-      .collect::<Vec<_>>()
-      .into_iter()
-      .rev()
-      .collect::<Vec<_>>();
 
     let is_a2a_active =
       !is_hark && group.workflow_mode == GroupWorkflowMode::A2aRelay && hop_depth < group.max_relay_hops;
@@ -23286,6 +23380,7 @@ impl SessionManager {
     stage_instruction: Option<&str>,
     fallback_stage_instruction: Option<&str>,
     attachment: Option<&GroupAttachment>,
+    upload_attachments: &[crate::protocol_client::DirectUploadAttachment],
     hop_depth: u8,
     fallback_reason_out: &mut Option<String>,
   ) -> Option<Option<String>> {
@@ -23454,7 +23549,7 @@ impl SessionManager {
         &cookie_header,
         timezone.as_deref(),
         &prompt,
-        &[],
+        upload_attachments,
         bound_thread_url.as_deref(),
         Some(prog_tx.clone()),
       )
@@ -23493,7 +23588,7 @@ impl SessionManager {
         proxy_url.as_ref(),
         &cookie_header,
         &prompt,
-        &[],
+        upload_attachments,
         Some(prog_tx.clone()),
       )
       .await
@@ -23824,6 +23919,7 @@ impl SessionManager {
     stage_instruction: Option<&str>,
     fallback_stage_instruction: Option<&str>,
     attachment: Option<&GroupAttachment>,
+    upload_attachments: &[crate::protocol_client::DirectUploadAttachment],
     hop_depth: u8,
   ) -> Option<String> {
     let transport = {
@@ -23877,6 +23973,7 @@ impl SessionManager {
               stage_instruction,
               fallback_stage_instruction,
               attachment,
+              upload_attachments,
               hop_depth,
               &mut protocol_fallback_reason,
             )
@@ -23906,6 +24003,17 @@ impl SessionManager {
         }
         #[cfg(desktop)]
         {
+          let uploaded_webview_att = if attachment.is_none() {
+            upload_attachments.first().map(|u| GroupAttachment {
+              filename: u.name.clone(),
+              mime_type: u.mime_type.clone(),
+              content: u.data_base64.clone(),
+              is_base64: true,
+            })
+          } else {
+            None
+          };
+          let effective_webview_att = attachment.or(uploaded_webview_att.as_ref());
           let member_lock = {
             let mut locked = self.inner.lock().await;
             *locked
@@ -23932,7 +24040,7 @@ impl SessionManager {
                 raw_user_content,
                 stage_instruction,
                 fallback_stage_instruction,
-                attachment,
+                effective_webview_att,
                 hop_depth,
               )
               .await
@@ -25735,6 +25843,7 @@ impl SessionManager {
     user_msg_id: String,
     raw_user_content: String,
     jobs: Vec<(usize, AccountKey, String, Option<String>, Option<ProviderId>)>,
+    upload_attachments: Arc<Vec<crate::protocol_client::DirectUploadAttachment>>,
   ) {
     let mut completed: Vec<(String, String)> = Vec::new();
     for (pos, (idx, member_key, msg_id, stage_label, auto_ch)) in jobs.iter().enumerate() {
@@ -25822,6 +25931,7 @@ impl SessionManager {
               filename,
               mime_type: "text/markdown".to_string(),
               content: full_prev_summary,
+              is_base64: false,
             }),
           )
         }
@@ -25838,6 +25948,7 @@ impl SessionManager {
           Some(&stage_inst),
           fallback_stage_inst.as_deref(),
           attachment.as_ref(),
+          if *idx == 0 { &upload_attachments } else { &[] },
           0,
           auto_ch.as_ref(),
         )
@@ -25880,6 +25991,7 @@ impl SessionManager {
     raw_user_content: String,
     hop_depth: u8,
     visited: Vec<AccountKey>,
+    upload_attachments: Arc<Vec<crate::protocol_client::DirectUploadAttachment>>,
   ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
     let stage_hint = if hop_depth > 0 {
@@ -25911,6 +26023,7 @@ impl SessionManager {
         stage_hint.as_deref(),
         None,
         None,
+        if hop_depth == 0 { &upload_attachments } else { &[] },
         hop_depth,
         auto_ch.as_ref(),
       )
@@ -26042,6 +26155,7 @@ impl SessionManager {
           relay_prompt,
           next_hop,
           next_visited,
+          Arc::new(Vec::new()),
         ));
       }
     }

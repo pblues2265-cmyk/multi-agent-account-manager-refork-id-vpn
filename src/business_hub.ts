@@ -13,6 +13,7 @@ import type {
 export type HubTabId = "setup" | "flows" | "affiliate" | "listing" | "autopost";
 export type AgentPoolRole = "muse_video" | "muse_text" | "google_pro" | "publisher";
 export type ListingCategory = "digital" | "music" | "shopee";
+export type HubFlowExecutionMode = "staged" | "a2a_relay" | "parallel";
 
 export interface CustomFlowStep {
   pool: "google_pro" | "muse_text" | "muse_video";
@@ -23,9 +24,30 @@ export interface CustomBusinessFlow {
   id: string;
   name: string;
   inputLabel: string;
-  mode: "a2a_relay" | "parallel";
+  mode: HubFlowExecutionMode;
   steps: CustomFlowStep[];
   targetNote: string;
+}
+
+export interface HubGroupPipelineStage {
+  label: string;
+  pool: string;
+  member: AccountKey;
+  memberAlias: string;
+  instruction: string;
+  approved: boolean;
+  approvedMsgId?: string;
+}
+
+export interface HubGroupPipeline {
+  groupId: string;
+  flowName: string;
+  kind: "flow" | "affiliate" | "listing" | "team";
+  currentStageIdx: number;
+  stages: HubGroupPipelineStage[];
+  userInput: string;
+  styleNote?: string;
+  createdAtMs: number;
 }
 
 export interface AffiliateCampaignItem {
@@ -67,6 +89,8 @@ interface PersistedHubState {
   affiliates: AffiliateCampaignItem[];
   listings: BatchListingItem[];
   posts: AutoPostQueueItem[];
+  pipelines?: Record<string, HubGroupPipeline>;
+  approvedMsgIds?: Record<string, boolean>;
 }
 
 export interface BusinessHubBridge {
@@ -150,7 +174,7 @@ const DEFAULT_FLOWS: CustomBusinessFlow[] = [
     id: "flow-shopee-ss",
     name: "Optimasi Produk Baru Shopee (Dari Screenshot Kompetitor)",
     inputLabel: "Deskripsi / Hasil Tangkapan Etalase Kompetitor",
-    mode: "a2a_relay",
+    mode: "staged",
     targetNote: "Seller Centre Shopee (Desain Baru + 3 Mockup + Video 6 dtk + Judul SEO)",
     steps: [
       {
@@ -161,12 +185,12 @@ const DEFAULT_FLOWS: CustomBusinessFlow[] = [
       {
         pool: "muse_text",
         instruction:
-          "Berdasarkan konsep desain sebelumnya, buatkan: (1) Judul Produk Shopee SEO High-CTR maks 120 karakter penuh kata kunci lokal, (2) Deskripsi terstruktur anti-komplain (Keunggulan, Spesifikasi, Isi Paket, Catatan Order), dan (3) Teks singkat untuk 3 slide foto sampul.",
+          "Berdasarkan konsep desain yang sudah di-ACC sebelumnya, buatkan: (1) Judul Produk Shopee SEO High-CTR maks 120 karakter penuh kata kunci lokal, (2) Deskripsi terstruktur anti-komplain (Keunggulan, Spesifikasi, Isi Paket, Catatan Order), dan (3) Teks singkat untuk 3 slide foto sampul.",
       },
       {
         pool: "muse_video",
         instruction:
-          "Generate video produk showcase berdurasi 6 detik yang halus & bersih untuk sampul produk Shopee dan Shopee Video berdasarkan konsep produk di atas.",
+          "Generate video produk showcase berdurasi 6 detik yang halus & bersih untuk sampul produk Shopee dan Shopee Video berdasarkan konsep & naskah yang sudah di-ACC di atas.",
       },
     ],
   },
@@ -174,7 +198,7 @@ const DEFAULT_FLOWS: CustomBusinessFlow[] = [
     id: "flow-affiliate-video",
     name: "Affiliate Video Project (Shopee Video & TikTok Keranjang)",
     inputLabel: "Nama Produk Affiliate & Keunggulan / Promo",
-    mode: "a2a_relay",
+    mode: "staged",
     targetNote: "Shopee Video, TikTok Affiliate, FB Reels & IG Reels",
     steps: [
       {
@@ -185,7 +209,7 @@ const DEFAULT_FLOWS: CustomBusinessFlow[] = [
       {
         pool: "muse_video",
         instruction:
-          "Generate klip visual B-roll vertikal 9:16 yang menarik perhatian di 3 detik pertama sesuai naskah affiliate di atas.",
+          "Generate klip visual B-roll vertikal 9:16 yang menarik perhatian di 3 detik pertama sesuai naskah affiliate & referensi foto yang sudah di-ACC di atas.",
       },
     ],
   },
@@ -193,7 +217,7 @@ const DEFAULT_FLOWS: CustomBusinessFlow[] = [
     id: "flow-youtube-music",
     name: "Konten Video YouTube + Jualan Lagu & Beatpack",
     inputLabel: "Genre, Mood & Tema Lagu / Visualizer",
-    mode: "a2a_relay",
+    mode: "staged",
     targetNote: "YouTube Studio + SoundOn/RouteNote/BeatStars Gratis",
     steps: [
       {
@@ -204,12 +228,12 @@ const DEFAULT_FLOWS: CustomBusinessFlow[] = [
       {
         pool: "google_pro",
         instruction:
-          "Buat konsep sampul album 3000x3000px & storyboard loop visual untuk video YouTube berdasarkan metadata lagu sebelumnya.",
+          "Buat konsep sampul album 3000x3000px & storyboard loop visual untuk video YouTube berdasarkan metadata lagu yang sudah di-ACC sebelumnya.",
       },
       {
         pool: "muse_video",
         instruction:
-          "Generate video loop visual atmosferik berkualitas tinggi yang mulus di-loop menggunakan FFmpeg untuk video musik YouTube.",
+          "Generate video loop visual atmosferik berkualitas tinggi yang mulus di-loop menggunakan FFmpeg untuk video musik YouTube sesuai konsep yang sudah di-ACC.",
       },
     ],
   },
@@ -217,7 +241,7 @@ const DEFAULT_FLOWS: CustomBusinessFlow[] = [
     id: "flow-digital-product",
     name: "Pabrik Produk Digital (Template / E-Book / Prompt Pack)",
     inputLabel: "Ide Produk Digital & Target Pembeli",
-    mode: "a2a_relay",
+    mode: "staged",
     targetNote: "Google Drive 10 TB + Lynk.id / Gumroad / Shopee Non-Fisik",
     steps: [
       {
@@ -228,7 +252,7 @@ const DEFAULT_FLOWS: CustomBusinessFlow[] = [
       {
         pool: "muse_text",
         instruction:
-          "Tulis copywriting halaman penjualan konversi tinggi untuk Lynk.id, Gumroad, dan Shopee Non-Fisik, lengkap dengan 5 poin manfaat utama, FAQ, dan teks promosi sosmed.",
+          "Tulis copywriting halaman penjualan konversi tinggi untuk Lynk.id, Gumroad, dan Shopee Non-Fisik berdasarkan materi yang sudah di-ACC, lengkap dengan 5 poin manfaat utama, FAQ, dan teks promosi sosmed.",
       },
     ],
   },
@@ -287,6 +311,11 @@ function loadPersistedState(): PersistedHubState {
             status: "queued",
           },
         ],
+        pipelines: parsed.pipelines && typeof parsed.pipelines === "object" ? parsed.pipelines : {},
+        approvedMsgIds:
+          parsed.approvedMsgIds && typeof parsed.approvedMsgIds === "object"
+            ? parsed.approvedMsgIds
+            : {},
       };
     }
   } catch {
@@ -299,6 +328,8 @@ function loadPersistedState(): PersistedHubState {
     affiliates: [],
     listings: [],
     posts: [],
+    pipelines: {},
+    approvedMsgIds: {},
   };
 }
 
@@ -307,15 +338,17 @@ let hubNotice = "";
 let hubBusy = false;
 let flowRunModalFlowId: string | null = null;
 let flowRunInputDraft = "";
+let flowRunStyleNoteDraft = "";
+let flowRunAttachments: DirectUploadAttachment[] = [];
 let builderVisible = false;
 let builderNameDraft = "";
 let builderInputDraft = "Topik / Link Produk / Screenshot";
-let builderModeDraft: "a2a_relay" | "parallel" = "a2a_relay";
+let builderModeDraft: HubFlowExecutionMode = "staged";
 let builderTargetDraft = "Posting Sosmed & Marketplace Gratis";
 let builderStepsDraft: CustomFlowStep[] = [
   { pool: "google_pro", instruction: "Analisis input berikut dan buat konsep utamanya: {input}" },
-  { pool: "muse_text", instruction: "Buatkan naskah, judul SEO, dan deskripsi lengkap berdasarkan konsep sebelumnya." },
-  { pool: "muse_video", instruction: "Generate klip video pendek 9:16 berdasarkan konsep & naskah di atas." },
+  { pool: "muse_text", instruction: "Buatkan naskah, judul SEO, dan deskripsi lengkap berdasarkan konsep yang sudah di-ACC." },
+  { pool: "muse_video", instruction: "Generate klip video pendek 9:16 berdasarkan konsep & naskah yang sudah di-ACC." },
 ];
 
 let affProductDraft = "";
@@ -323,13 +356,16 @@ let affPlatformDraft = "Shopee Video + TikTok Affiliate";
 let affHookDraft = "Masalah Harian -> Solusi Cepat -> CTA Keranjang";
 let affVariationsDraft = 3;
 let affNotesDraft = "";
+let affExecModeDraft: "staged" | "parallel" = "staged";
+let affAttachments: DirectUploadAttachment[] = [];
 
 let listCategoryDraft: ListingCategory = "digital";
 let listBatchTextDraft = "";
 let listMarketDraft = "Lynk.id + Gumroad Gratis";
 let listPriceDraft = "49000";
 let listDriveDraft = "";
-let uploadedCompetitorImage: DirectUploadAttachment | null = null;
+let listExecModeDraft: "staged" | "parallel" = "staged";
+let uploadedCompetitorImages: DirectUploadAttachment[] = [];
 
 let postTitleDraft = "";
 let postCaptionDraft = "";
@@ -348,6 +384,74 @@ function saveHubState(): void {
   } catch {
     // ignore quota errors
   }
+}
+
+export function getGroupPipeline(groupId: string): HubGroupPipeline | null {
+  return (hubState.pipelines && hubState.pipelines[groupId]) || null;
+}
+
+export function saveGroupPipeline(pipeline: HubGroupPipeline): void {
+  if (!hubState.pipelines) hubState.pipelines = {};
+  hubState.pipelines[pipeline.groupId] = pipeline;
+  saveHubState();
+}
+
+export function clearGroupPipeline(groupId: string): void {
+  if (hubState.pipelines && hubState.pipelines[groupId]) {
+    delete hubState.pipelines[groupId];
+    saveHubState();
+  }
+}
+
+export function isMessageApproved(msgId: string): boolean {
+  return Boolean(hubState.approvedMsgIds && hubState.approvedMsgIds[msgId]);
+}
+
+export function markMessageApproved(
+  msgId: string,
+  groupId?: string,
+  stageIdx?: number
+): void {
+  if (!hubState.approvedMsgIds) hubState.approvedMsgIds = {};
+  hubState.approvedMsgIds[msgId] = true;
+  if (groupId && hubState.pipelines && hubState.pipelines[groupId]) {
+    const pipe = hubState.pipelines[groupId];
+    const targetIdx =
+      typeof stageIdx === "number" && stageIdx >= 0 && stageIdx < pipe.stages.length
+        ? stageIdx
+        : pipe.currentStageIdx;
+    if (pipe.stages[targetIdx]) {
+      pipe.stages[targetIdx].approved = true;
+      pipe.stages[targetIdx].approvedMsgId = msgId;
+      if (targetIdx + 1 < pipe.stages.length) {
+        pipe.currentStageIdx = targetIdx + 1;
+      }
+    }
+  }
+  saveHubState();
+}
+
+export function addContentToAutoPostQueue(
+  title: string,
+  caption: string,
+  hashtags = "#fyp #rekomendasi #konten"
+): void {
+  hubState.posts.unshift({
+    id: "PST-" + Date.now(),
+    title: title.slice(0, 110) || "Konten Siap Posting (ACC)",
+    caption: caption.slice(0, 1200),
+    hashtags,
+    scheduleNote: "Siap Jadwal • Dari Hasil ACC",
+    channels: ["TikTok", "Shopee", "FB-IG", "YTStudio"],
+    status: "queued",
+  });
+  hubState.activeTab = "autopost";
+  saveHubState();
+}
+
+export function setHubActiveTab(tab: HubTabId): void {
+  hubState.activeTab = tab;
+  saveHubState();
 }
 
 function accountKeyStr(acc: AccountKey): string {
@@ -453,6 +557,77 @@ async function copyClipboardSafe(text: string): Promise<void> {
   }
 }
 
+function readUploadedFiles(
+  files: FileList | null,
+  existing: DirectUploadAttachment[]
+): Promise<DirectUploadAttachment[]> {
+  return new Promise((resolve) => {
+    const out = existing.slice(0, 3);
+    if (!files || files.length === 0) {
+      resolve(out);
+      return;
+    }
+    const list: File[] = [];
+    for (let i = 0; i < files.length && out.length + list.length < 3; i++) {
+      const f = files[i];
+      if (f && f.size <= 10 * 1024 * 1024) list.push(f);
+    }
+    if (list.length === 0) {
+      resolve(out);
+      return;
+    }
+    let done = 0;
+    for (let i = 0; i < list.length; i++) {
+      const f = list[i];
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || "");
+        const comma = res.indexOf(",");
+        const b64 = comma >= 0 ? res.slice(comma + 1) : res;
+        out.push({
+          name: f.name,
+          mimeType: f.type || "image/png",
+          dataBase64: b64,
+          size: f.size,
+        });
+        done++;
+        if (done === list.length) resolve(out);
+      };
+      reader.onerror = () => {
+        done++;
+        if (done === list.length) resolve(out);
+      };
+      reader.readAsDataURL(f);
+    }
+  });
+}
+
+function renderAttachmentThumbsHtml(
+  items: DirectUploadAttachment[],
+  delAttr: string
+): string {
+  if (items.length === 0) return "";
+  return `
+    <div class="bh-ref-thumbs">
+      ${items
+        .map((it, idx) => {
+          const isImg = (it.mimeType || "").toLowerCase().indexOf("image/") === 0;
+          const preview = isImg
+            ? `<img class="bh-ref-thumb-img" src="data:${escapeHtml(it.mimeType)};base64,${escapeHtml(it.dataBase64)}" alt="${escapeHtml(it.name)}" />`
+            : `<span class="bh-ref-thumb-file">📎</span>`;
+          return `
+            <div class="bh-ref-thumb-item">
+              ${preview}
+              <span class="bh-ref-thumb-name" title="${escapeHtml(it.name)}">${escapeHtml(it.name)}</span>
+              <button class="bh-ref-thumb-del" type="button" ${delAttr}="${idx}" title="Hapus lampiran">✕</button>
+            </div>
+          `;
+        })
+        .join("")}
+    </div>
+  `;
+}
+
 async function dispatchRealGroupWorkflow(
   bridge: BusinessHubBridge,
   groupName: string,
@@ -460,7 +635,12 @@ async function dispatchRealGroupWorkflow(
   members: AccountKey[],
   roles: GroupMemberRole[],
   sharedContext: string,
-  promptContent: string
+  promptContent: string,
+  options?: {
+    initialTargets?: AccountKey[];
+    attachments?: DirectUploadAttachment[];
+    pipeline?: Omit<HubGroupPipeline, "groupId"> | null;
+  }
 ): Promise<string | null> {
   const snap0 = bridge.getSnapshot();
   if (!snap0) return null;
@@ -499,10 +679,10 @@ async function dispatchRealGroupWorkflow(
   const defaultSkills: GroupSharedSkill[] = [
     {
       id: "skill-structured-handoff",
-      name: "Format Estafet A2A Bersih",
-      description: "Pastikan setiap tahap memberi hasil siap pakai untuk tahap berikutnya",
+      name: "Format Produksi & Revisi Bersih",
+      description: "Pastikan setiap tahap memberi hasil siap preview, mudah direvisi, dan siap dipakai tahap berikutnya",
       content:
-        "Tulis hasil secara padat, jelas, berbahasa Indonesia natural, dan langsung siap dipakai komersial tanpa basa-basi pembuka.",
+        "Tulis hasil secara padat, jelas, berbahasa Indonesia natural, dan langsung siap dipakai komersial tanpa basa-basi pembuka. Jika user menyertakan foto referensi atau catatan revisi, ikuti dengan presisi.",
       enabled: true,
     },
   ];
@@ -515,13 +695,33 @@ async function dispatchRealGroupWorkflow(
   });
   bridge.applySnapshot(snap);
 
+  if (options && options.pipeline) {
+    saveGroupPipeline({
+      groupId,
+      ...options.pipeline,
+    });
+  } else if (options && options.pipeline === null) {
+    clearGroupPipeline(groupId);
+  }
+
+  const dispatchTargets =
+    options && options.initialTargets && options.initialTargets.length > 0
+      ? options.initialTargets
+      : mode === "a2a_relay"
+        ? [members[0]]
+        : members;
+
   // Switch focus to group chat & dispatch live message
   await bridge.closeHubAndFocusGroup(groupId);
   const afterSend = await invoke<ManagerSnapshot>("send_group_message", {
     groupId,
     content: promptContent,
-    targetMembers: mode === "a2a_relay" ? [members[0]] : members,
+    targetMembers: dispatchTargets,
     autoChannels: null,
+    attachments:
+      options && options.attachments && options.attachments.length > 0
+        ? options.attachments
+        : null,
   });
   bridge.applySnapshot(afterSend);
   return groupId;
@@ -687,15 +887,38 @@ export function renderBusinessHubModal(state: ManagerSnapshot, overlayClass: str
           <div class="bh-panel-head">
             <div>
               <div class="bh-panel-title">Jalankan Alur: ${escapeHtml(activeRunFlow.name)}</div>
-              <p class="bh-subtext">Aplikasi akan memilih akun dengan sisa kuota tertinggi dari masing-masing pool dan membuka Grup Estafet A2A otomatis.</p>
+              <p class="bh-subtext">
+                ${
+                  activeRunFlow.mode === "staged"
+                    ? "Mode Fleksibel <strong>Bertahap + Preview &amp; ACC</strong>: Tahap 1 berjalan dulu agar Anda bisa <strong>Preview</strong>, <strong>Revisi + Foto Referensi</strong>, lalu klik <strong>✅ ACC &amp; Lanjut Tahap Berikutnya</strong>."
+                    : "Aplikasi akan memilih akun dengan sisa kuota tertinggi dari masing-masing pool dan membuka Grup Produksi otomatis."
+                }
+              </p>
             </div>
             <button id="bh-cancel-run-flow" class="mini-btn" type="button">Batal</button>
           </div>
           <label class="bh-label">${escapeHtml(activeRunFlow.inputLabel)}</label>
           <textarea id="bh-flow-run-input" class="bh-textarea" rows="3" placeholder="Ketik topik, link produk, atau catatan kompetitor di sini...">${escapeHtml(flowRunInputDraft)}</textarea>
+
+          <div class="bh-grid-2">
+            <div>
+              <label class="bh-label">Unggah Foto Produk / Referensi Visual (Opsional, maks 3 foto)</label>
+              <input id="bh-flow-run-files" class="bh-input" type="file" accept="image/*,.pdf,.txt,.md" multiple />
+            </div>
+            <div>
+              <label class="bh-label">Catatan Gaya / Referensi Hasil yang Diinginkan</label>
+              <input id="bh-flow-run-style" class="bh-input" type="text" value="${escapeHtml(flowRunStyleNoteDraft)}" placeholder="Misal: tone hangat, clean minimalis, angle close-up, bahasa santai..." />
+            </div>
+          </div>
+          ${renderAttachmentThumbsHtml(flowRunAttachments, "data-bh-del-flow-att")}
+
           <div class="bh-actions-end">
             <button id="bh-confirm-run-flow" class="btn primary" type="button" ${hubBusy ? "disabled" : ""}>
-              Mulai Estafet A2A di Akun AI Asli →
+              ${
+                activeRunFlow.mode === "staged"
+                  ? "Mulai Tahap 1 (Preview & ACC Sebelum Lanjut) →"
+                  : "Mulai Produksi di Akun AI Asli →"
+              }
             </button>
           </div>
         </div>
@@ -709,7 +932,7 @@ export function renderBusinessHubModal(state: ManagerSnapshot, overlayClass: str
           <div class="bh-panel-head">
             <div>
               <div class="bh-panel-title">${escapeHtml(fl.name)}</div>
-              <div class="bh-subtext">Mode: <strong>${fl.mode === "a2a_relay" ? "Estafet A2A Berurutan" : "Paralel Multi-Agen"}</strong> • Target: ${escapeHtml(fl.targetNote)}</div>
+              <div class="bh-subtext">Mode: <strong>${fl.mode === "staged" ? "Bertahap + Preview & ACC (Fleksibel)" : fl.mode === "a2a_relay" ? "Estafet A2A Otomatis" : "Paralel Multi-Agen"}</strong> • Target: ${escapeHtml(fl.targetNote)}</div>
             </div>
             <div class="dash-ops-cell">
               <button class="btn mini-test-btn primary" type="button" data-bh-run-flow="${escapeHtml(fl.id)}">Jalankan Alur →</button>
@@ -732,8 +955,8 @@ export function renderBusinessHubModal(state: ManagerSnapshot, overlayClass: str
     bodyHtml = `
       <div class="bh-toolbar-between">
         <div>
-          <div class="bh-panel-title">Daftar Alur Bisnis Anda (Bebas Ditambah &amp; Dirangkai Manual)</div>
-          <p class="bh-subtext">Setiap alur menghubungkan akun Google AI Pro, Muse Non-Video, dan Muse Video secara otomatis menggunakan fitur Estafet A2A gratis.</p>
+          <div class="bh-panel-title">Daftar Alur Bisnis Anda (Fleksibel: Preview → Revisi + Foto → ACC → Tahap Berikutnya)</div>
+          <p class="bh-subtext">Semua alur kini mendukung unggah foto referensi, preview hasil dulu sebelum ACC, koreksi/revisi berulang, lalu lanjut ke agen tahap berikutnya.</p>
         </div>
         <button id="bh-toggle-builder-btn" class="btn primary" type="button">
           ${builderVisible ? "Tutup Form Alur Manual" : "+ Tambah Alur Bisnis Manual"}
@@ -759,7 +982,8 @@ export function renderBusinessHubModal(state: ManagerSnapshot, overlayClass: str
             <div>
               <label class="bh-label">Mode Eksekusi Antar-Agen</label>
               <select id="bh-cf-mode" class="bh-input">
-                <option value="a2a_relay" ${builderModeDraft === "a2a_relay" ? "selected" : ""}>Estafet A2A Berurutan (Tahap 1 -> Tahap 2 -> Tahap 3)</option>
+                <option value="staged" ${builderModeDraft === "staged" ? "selected" : ""}>Bertahap + Preview &amp; ACC (Rekomendasi — Koreksi dulu sebelum lanjut)</option>
+                <option value="a2a_relay" ${builderModeDraft === "a2a_relay" ? "selected" : ""}>Estafet A2A Otomatis (Tahap 1 -> Tahap 2 -> Tahap 3)</option>
                 <option value="parallel" ${builderModeDraft === "parallel" ? "selected" : ""}>Paralel Serentak (Semua Agen Jalan Bersamaan)</option>
               </select>
             </div>
@@ -789,7 +1013,7 @@ export function renderBusinessHubModal(state: ManagerSnapshot, overlayClass: str
   if (hubState.activeTab === "affiliate") {
     const affListHtml =
       hubState.affiliates.length === 0
-        ? `<div class="modal-hint">Belum ada kampanye affiliate. Isi form di kiri untuk membagi pembuatan beberapa variasi video unik ke akun Muse Video Anda.</div>`
+        ? `<div class="modal-hint">Belum ada kampanye affiliate. Isi form di kiri, lampirkan foto produk (opsional), lalu jalankan untuk Preview, Revisi &amp; ACC video Anda.</div>`
         : hubState.affiliates
             .map(
               (af) => `
@@ -800,6 +1024,7 @@ export function renderBusinessHubModal(state: ManagerSnapshot, overlayClass: str
                 <div class="bh-subtext">Dibuat: ${escapeHtml(af.createdAt)}</div>
               </div>
               <div class="dash-ops-cell">
+                ${af.groupId ? `<button class="mini-btn" type="button" data-bh-open-group="${escapeHtml(af.groupId)}">👁️ Preview &amp; Revisi</button>` : ""}
                 <button class="mini-btn" type="button" data-bh-aff-ffmpeg="${escapeHtml(af.id)}">Script FFmpeg (.sh)</button>
                 <button class="btn mini-test-btn primary" type="button" data-bh-aff-to-post="${escapeHtml(af.id)}">Ke Auto-Post →</button>
               </div>
@@ -811,11 +1036,21 @@ export function renderBusinessHubModal(state: ManagerSnapshot, overlayClass: str
     bodyHtml = `
       <div class="bh-grid-sidebar">
         <div class="bh-panel">
-          <div class="bh-panel-title">Generator Video Affiliate Multi-Variasi (Shopee &amp; TikTok)</div>
-          <p class="bh-subtext">Membagi pembuatan 1–5 variasi video vertikal 9:16 ke beberapa akun <strong>Muse Video</strong> secara paralel agar bebas deteksi konten duplikat.</p>
+          <div class="bh-panel-title">Generator Video Affiliate + Foto Referensi &amp; Preview/ACC</div>
+          <p class="bh-subtext">Unggah foto produk/referensi agar hasil video <strong>Muse Video</strong> sesuai ekspektasi. Preview hasil dulu, revisi bila perlu, lalu ACC ke tahap berikutnya!</p>
 
           <label class="bh-label">Nama Produk / Link Affiliate</label>
           <input id="bh-aff-prod" class="bh-input" type="text" value="${escapeHtml(affProductDraft)}" placeholder="Contoh: Vacuum Cleaner Portable Mobil & Kasur Tanpa Kabel" />
+
+          <label class="bh-label">Foto Produk / Referensi Visual (Opsional, maks 3 foto)</label>
+          <input id="bh-aff-files" class="bh-input" type="file" accept="image/*" multiple />
+          ${renderAttachmentThumbsHtml(affAttachments, "data-bh-del-aff-att")}
+
+          <label class="bh-label">Mode Produksi Affiliate</label>
+          <select id="bh-aff-mode" class="bh-input">
+            <option value="staged" ${affExecModeDraft === "staged" ? "selected" : ""}>Bertahap + Preview &amp; ACC (Naskah dulu → Preview/Revisi → ACC → Generate Video)</option>
+            <option value="parallel" ${affExecModeDraft === "parallel" ? "selected" : ""}>Paralel Langsung (Naskah + Semua Variasi Video Jalan Serentak)</option>
+          </select>
 
           <label class="bh-label">Target Program Affiliate</label>
           <select id="bh-aff-plat" class="bh-input">
@@ -827,32 +1062,36 @@ export function renderBusinessHubModal(state: ManagerSnapshot, overlayClass: str
 
           <label class="bh-label">Gaya Hook Video</label>
           <select id="bh-aff-hook" class="bh-input">
-            <option value="Masalah Harian -> Solusi Cepat -> CTA Keranjang">Masalah Harian → Solusi Cepat → CTA Keranjang</option>
-            <option value="Review Jujur Unboxing + Tes Kekuatan">Review Jujur Unboxing + Tes Kekuatan Produk</option>
-            <option value="Komparasi Barang Biasa vs Produk Ini">Komparasi Barang Biasa vs Produk Rekomendasi</option>
-            <option value="Racun Aesthetic Rumah Rapi Minimalis">Racun Aesthetic Kamar / Rumah Rapi</option>
+            <option value="Masalah Harian -> Solusi Cepat -> CTA Keranjang" ${affHookDraft.indexOf("Masalah Harian") >= 0 ? "selected" : ""}>Masalah Harian → Solusi Cepat → CTA Keranjang</option>
+            <option value="Review Jujur Unboxing + Tes Kekuatan" ${affHookDraft.indexOf("Review Jujur") >= 0 ? "selected" : ""}>Review Jujur Unboxing + Tes Kekuatan Produk</option>
+            <option value="Komparasi Barang Biasa vs Produk Ini" ${affHookDraft.indexOf("Komparasi") >= 0 ? "selected" : ""}>Komparasi Barang Biasa vs Produk Rekomendasi</option>
+            <option value="Racun Aesthetic Rumah Rapi Minimalis" ${affHookDraft.indexOf("Racun Aesthetic") >= 0 ? "selected" : ""}>Racun Aesthetic Kamar / Rumah Rapi</option>
           </select>
 
           <label class="bh-label">Jumlah Variasi Video Unik (1 Akun Muse Video = 1 Variasi)</label>
           <select id="bh-aff-vars" class="bh-input">
-            <option value="3" ${affVariationsDraft === 3 ? "selected" : ""}>3 Variasi Video Paralel (3 Akun Muse Video)</option>
-            <option value="5" ${affVariationsDraft === 5 ? "selected" : ""}>5 Variasi Video Paralel (5 Akun Muse Video Penuh)</option>
+            <option value="3" ${affVariationsDraft === 3 ? "selected" : ""}>3 Variasi Video (3 Akun Muse Video)</option>
+            <option value="5" ${affVariationsDraft === 5 ? "selected" : ""}>5 Variasi Video (5 Akun Muse Video Penuh)</option>
             <option value="1" ${affVariationsDraft === 1 ? "selected" : ""}>1 Video Cepat</option>
           </select>
 
-          <label class="bh-label">Keunggulan / Diskon yang Ditonjolkan</label>
-          <input id="bh-aff-notes" class="bh-input" type="text" value="${escapeHtml(affNotesDraft)}" placeholder="Contoh: Filter bisa dicuci, baterai awet, lagi diskon 40%" />
+          <label class="bh-label">Keunggulan / Diskon / Arahan Visual</label>
+          <input id="bh-aff-notes" class="bh-input" type="text" value="${escapeHtml(affNotesDraft)}" placeholder="Contoh: Filter bisa dicuci, baterai awet, tampilkan warna putih sesuai foto" />
 
           <button id="bh-run-affiliate-btn" class="btn primary" type="button" ${hubBusy ? "disabled" : ""}>
-            Generate Script &amp; Video Paralel di Akun Muse →
+            ${
+              affExecModeDraft === "staged"
+                ? "Mulai Tahap 1 Naskah (Preview & ACC → Lanjut Video) →"
+                : "Generate Script & Video Paralel di Akun Muse →"
+            }
           </button>
         </div>
 
         <div class="bh-panel">
           <div class="bh-toolbar-between">
             <div>
-              <div class="bh-panel-title">Riwayat Proyek Affiliate &amp; Perakit FFmpeg Ringan</div>
-              <p class="bh-subtext">Unduh script <code>.sh</code> (preset <code>ultrafast</code> ramah CPU MacBook Pro 2013) untuk menyatukan klip Muse Video + audio di Terminal Big Sur.</p>
+              <div class="bh-panel-title">Riwayat Proyek Affiliate, Preview Video &amp; FFmpeg</div>
+              <p class="bh-subtext">Klik <strong>👁️ Preview &amp; Revisi</strong> untuk menonton video hasil agen, memberi revisi/referensi foto, lalu ACC sebelum masuk Auto-Post.</p>
             </div>
           </div>
           <div class="bh-list-wrap">${affListHtml}</div>
@@ -888,8 +1127,8 @@ export function renderBusinessHubModal(state: ManagerSnapshot, overlayClass: str
     bodyHtml = `
       <div class="bh-grid-sidebar">
         <div class="bh-panel">
-          <div class="bh-panel-title">Batch Listing oleh Beberapa Agen Muse (Digital, Lagu &amp; Shopee)</div>
-          <p class="bh-subtext">Masukkan banyak produk/lagu sekaligus (1 baris = dikerjakan 1 Agen Muse berbeda secara paralel) atau unggah Screenshot Etalase Kompetitor.</p>
+          <div class="bh-panel-title">Batch Listing Multi-Agen + Foto Referensi &amp; Preview/ACC</div>
+          <p class="bh-subtext">Unggah foto produk/screenshot kompetitor (opsional), lalu jalankan bertahap agar Anda bisa preview, revisi, &amp; ACC tiap hasil agen sebelum upload ke toko.</p>
 
           <label class="bh-label">Kategori Listing</label>
           <select id="bh-list-cat" class="bh-input">
@@ -898,15 +1137,22 @@ export function renderBusinessHubModal(state: ManagerSnapshot, overlayClass: str
             <option value="shopee" ${listCategoryDraft === "shopee" ? "selected" : ""}>Optimasi Produk Baru Shopee / TikTok (Dari Kompetitor)</option>
           </select>
 
-          <label class="bh-label">Opsional: Unggah Screenshot Etalase Kompetitor (.PNG/.JPG)</label>
-          <input id="bh-ss-upload" class="bh-input" type="file" accept="image/*" />
+          <label class="bh-label">Mode Eksekusi Listing</label>
+          <select id="bh-list-mode" class="bh-input">
+            <option value="staged" ${listExecModeDraft === "staged" ? "selected" : ""}>Bertahap + Preview &amp; ACC (Cek &amp; revisi agen per tahap)</option>
+            <option value="parallel" ${listExecModeDraft === "parallel" ? "selected" : ""}>Paralel Serentak (Semua agen jalan bersamaan)</option>
+          </select>
+
+          <label class="bh-label">Foto Produk / Screenshot Kompetitor (Opsional, maks 3 foto)</label>
+          <input id="bh-ss-upload" class="bh-input" type="file" accept="image/*" multiple />
+          ${renderAttachmentThumbsHtml(uploadedCompetitorImages, "data-bh-del-list-att")}
           ${
-            uploadedCompetitorImage
-              ? `<div class="bh-subtext">Screenshot siap dikirim ke Agen: <strong>${escapeHtml(uploadedCompetitorImage.name)}</strong> <button id="bh-send-ss-direct" class="mini-btn" type="button">Bedah Screenshot Ini di Muse ⚡</button></div>`
+            uploadedCompetitorImages.length > 0
+              ? `<div class="bh-subtext" style="margin-top:4px;"><button id="bh-send-ss-direct" class="mini-btn" type="button">Atau Bedah Foto Langsung di 1 Akun Muse ⚡</button></div>`
               : ""
           }
 
-          <label class="bh-label">Daftar Judul Produk / Lagu (1 Baris = 1 Agen Muse Paralel)</label>
+          <label class="bh-label">Daftar Judul Produk / Lagu (1 Baris = 1 Item / Agen)</label>
           <textarea id="bh-list-items" class="bh-textarea" rows="4" placeholder="Contoh:\n50 Template Canva Kemasan Kopi\nE-Book Panduan Jualan Lagu AI\nPack Hook Video Affiliate">${escapeHtml(listBatchTextDraft)}</textarea>
 
           <div class="bh-grid-2">
@@ -924,7 +1170,11 @@ export function renderBusinessHubModal(state: ManagerSnapshot, overlayClass: str
           <input id="bh-list-drive" class="bh-input" type="text" value="${escapeHtml(listDriveDraft)}" placeholder="https://drive.google.com/drive/folders/..." />
 
           <button id="bh-dispatch-listing-btn" class="btn primary" type="button" ${hubBusy ? "disabled" : ""}>
-            Bagi ke Beberapa Agen Muse Paralel &amp; Buat Listing →
+            ${
+              listExecModeDraft === "staged"
+                ? "Mulai Produksi Listing (Bertahap + Preview & ACC) →"
+                : "Bagi ke Beberapa Agen Muse Paralel & Buat Listing →"
+            }
           </button>
         </div>
 
@@ -1182,7 +1432,7 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
     builderInputDraft = (e.target as HTMLInputElement).value;
   });
   document.querySelector<HTMLSelectElement>("#bh-cf-mode")?.addEventListener("change", (e) => {
-    builderModeDraft = (e.target as HTMLSelectElement).value as "a2a_relay" | "parallel";
+    builderModeDraft = (e.target as HTMLSelectElement).value as HubFlowExecutionMode;
   });
   document.querySelector<HTMLInputElement>("#bh-cf-target")?.addEventListener("input", (e) => {
     builderTargetDraft = (e.target as HTMLInputElement).value;
@@ -1216,7 +1466,7 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
   document.querySelector<HTMLButtonElement>("#bh-add-step-btn")?.addEventListener("click", () => {
     builderStepsDraft.push({
       pool: "muse_text",
-      instruction: "Olahan lanjutan berdasarkan output tahap sebelumnya.",
+      instruction: "Olahan lanjutan berdasarkan output tahap sebelumnya yang sudah di-ACC.",
     });
     bridge.rerender();
   });
@@ -1267,15 +1517,35 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
   document.querySelector<HTMLTextAreaElement>("#bh-flow-run-input")?.addEventListener("input", (e) => {
     flowRunInputDraft = (e.target as HTMLTextAreaElement).value;
   });
+  document.querySelector<HTMLInputElement>("#bh-flow-run-style")?.addEventListener("input", (e) => {
+    flowRunStyleNoteDraft = (e.target as HTMLInputElement).value;
+  });
+  document.querySelector<HTMLInputElement>("#bh-flow-run-files")?.addEventListener("change", async (e) => {
+    const input = e.target as HTMLInputElement;
+    flowRunAttachments = await readUploadedFiles(input.files, flowRunAttachments);
+    input.value = "";
+    bridge.rerender();
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-bh-del-flow-att]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.bhDelFlowAtt);
+      if (idx >= 0 && idx < flowRunAttachments.length) {
+        flowRunAttachments.splice(idx, 1);
+        bridge.rerender();
+      }
+    });
+  });
 
   document.querySelector<HTMLButtonElement>("#bh-confirm-run-flow")?.addEventListener("click", async () => {
     const snap = bridge.getSnapshot();
     const flow = hubState.flows.find((f) => f.id === flowRunModalFlowId);
     if (!snap || !flow || hubBusy) return;
     const userInput = flowRunInputDraft.trim() || "Jalankan proyek sesuai standar terbaik";
+    const styleNote = flowRunStyleNoteDraft.trim();
 
     const chosenMembers: AccountKey[] = [];
     const roles: GroupMemberRole[] = [];
+    const pipelineStages: HubGroupPipelineStage[] = [];
     const usedKeys = new Set<string>();
 
     for (let i = 0; i < flow.steps.length; i++) {
@@ -1299,40 +1569,85 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
           chosenMembers.push(memberKey);
           usedKeys.add(k);
         }
+        const resolvedInst = st.instruction.replace(/\{input\}/g, userInput);
         roles.push({
           member: memberKey,
-          role: `Tahap ${i + 1} (${poolLabel(st.pool)}): ${st.instruction.replace(/\{input\}/g, userInput)}`,
+          role: `Tahap ${i + 1} (${poolLabel(st.pool)}): ${resolvedInst}`,
+        });
+        pipelineStages.push({
+          label: `Tahap ${i + 1} · ${poolLabel(st.pool).split(" (")[0]}`,
+          pool: st.pool,
+          member: memberKey,
+          memberAlias: picked.alias || "Agen",
+          instruction: resolvedInst,
+          approved: false,
         });
       }
     }
 
-    const promptLines = [
-      `PROYEK ALUR BISNIS: ${flow.name}`,
-      `INPUT UTAMA: ${userInput}`,
-      "",
-      "PANDUAN ESTAFET ANTAR-AGEN:",
-    ];
-    for (let i = 0; i < flow.steps.length; i++) {
-      promptLines.push(
-        `- Tahap ${i + 1} [${poolLabel(flow.steps[i].pool)}]: ${flow.steps[i].instruction.replace(/\{input\}/g, userInput)}`
-      );
-    }
+    const isStaged = flow.mode === "staged";
+    const firstStage = pipelineStages[0];
+    const promptLines = isStaged && firstStage
+      ? [
+          `PROYEK BERTAHAP (TAHAP 1 dari ${pipelineStages.length}): ${flow.name}`,
+          `INPUT UTAMA: ${userInput}`,
+          ...(styleNote ? [`REFERENSI GAYA / ARAHAN USER: ${styleNote}`] : []),
+          ...(flowRunAttachments.length > 0
+            ? [`LAMPIRAN REFERENSI: ${flowRunAttachments.map((a) => a.name).join(", ")} (ikuti referensi visual ini)`]
+            : []),
+          "",
+          `TUGAS TAHAP 1 UNTUK @${firstStage.memberAlias}:`,
+          firstStage.instruction,
+          "",
+          "Catatan: Agen tahap selanjutnya sedang menunggu Preview & ACC dari user. Berikan hasil terbaik untuk tahap 1 saja agar user bisa preview & revisi bila perlu.",
+        ]
+      : [
+          `PROYEK ALUR BISNIS: ${flow.name}`,
+          `INPUT UTAMA: ${userInput}`,
+          ...(styleNote ? [`REFERENSI GAYA / ARAHAN USER: ${styleNote}`] : []),
+          "",
+          "PANDUAN ANTAR-AGEN:",
+          ...flow.steps.map(
+            (st, idx) =>
+              `- Tahap ${idx + 1} [${poolLabel(st.pool)}]: ${st.instruction.replace(/\{input\}/g, userInput)}`
+          ),
+        ];
+
+    const wfMode: GroupWorkflowMode = flow.mode === "staged" ? "parallel" : flow.mode;
 
     hubBusy = true;
     try {
       await dispatchRealGroupWorkflow(
         bridge,
         `[Alur] ${flow.name.slice(0, 28)}`,
-        flow.mode,
+        wfMode,
         chosenMembers,
         roles,
-        `Target Distribusi: ${flow.targetNote}`,
-        promptLines.join("\n")
+        `Target Distribusi: ${flow.targetNote}${styleNote ? ` | Arahan Gaya: ${styleNote}` : ""}`,
+        promptLines.join("\n"),
+        {
+          initialTargets: isStaged && firstStage ? [firstStage.member] : undefined,
+          attachments: flowRunAttachments.slice(),
+          pipeline:
+            pipelineStages.length > 0
+              ? {
+                  flowName: flow.name,
+                  kind: "flow",
+                  currentStageIdx: 0,
+                  stages: pipelineStages,
+                  userInput,
+                  styleNote,
+                  createdAtMs: Date.now(),
+                }
+              : null,
+        }
       );
       flowRunModalFlowId = null;
       flowRunInputDraft = "";
+      flowRunStyleNoteDraft = "";
+      flowRunAttachments = [];
     } catch (err) {
-      hubNotice = "Gagal menjalankan estafet A2A: " + String(err);
+      hubNotice = "Gagal menjalankan alur produksi: " + String(err);
       bridge.rerender();
     } finally {
       hubBusy = false;
@@ -1342,6 +1657,10 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
   /* ---- TAB 3 EVENTS: AFFILIATE VIDEO ---- */
   document.querySelector<HTMLInputElement>("#bh-aff-prod")?.addEventListener("input", (e) => {
     affProductDraft = (e.target as HTMLInputElement).value;
+  });
+  document.querySelector<HTMLSelectElement>("#bh-aff-mode")?.addEventListener("change", (e) => {
+    affExecModeDraft = (e.target as HTMLSelectElement).value as "staged" | "parallel";
+    bridge.rerender();
   });
   document.querySelector<HTMLSelectElement>("#bh-aff-plat")?.addEventListener("change", (e) => {
     affPlatformDraft = (e.target as HTMLSelectElement).value;
@@ -1354,6 +1673,28 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
   });
   document.querySelector<HTMLInputElement>("#bh-aff-notes")?.addEventListener("input", (e) => {
     affNotesDraft = (e.target as HTMLInputElement).value;
+  });
+  document.querySelector<HTMLInputElement>("#bh-aff-files")?.addEventListener("change", async (e) => {
+    const input = e.target as HTMLInputElement;
+    affAttachments = await readUploadedFiles(input.files, affAttachments);
+    input.value = "";
+    bridge.rerender();
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-bh-del-aff-att]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.bhDelAffAtt);
+      if (idx >= 0 && idx < affAttachments.length) {
+        affAttachments.splice(idx, 1);
+        bridge.rerender();
+      }
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-bh-open-group]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const gid = btn.dataset.bhOpenGroup;
+      if (!gid) return;
+      await bridge.closeHubAndFocusGroup(gid);
+    });
   });
 
   document.querySelector<HTMLButtonElement>("#bh-run-affiliate-btn")?.addEventListener("click", async () => {
@@ -1370,6 +1711,7 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
     const vidPool = getSortedPoolAccounts(snap, "muse_video");
     const members: AccountKey[] = [];
     const roles: GroupMemberRole[] = [];
+    const pipelineStages: HubGroupPipelineStage[] = [];
     const seen = new Set<string>();
 
     if (txtPool.length > 0) {
@@ -1377,9 +1719,18 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
       const mk = { providerId: writer.providerId, uuid: writer.uuid };
       members.push(mk);
       seen.add(accountKeyStr(writer));
+      const scriptInst = `Buat ${affVariationsDraft} naskah hook affiliate 15 detik berbeda (Hook 3 detik pertama + Isi + CTA keranjang) + caption & hashtag untuk "${prod}" di ${affPlatformDraft} dengan gaya ${affHookDraft}.`;
       roles.push({
         member: mk,
-        role: `Penulis Script Affiliate: Buat ${affVariationsDraft} naskah hook 15 detik berbeda + caption & hashtag keranjang untuk ${affPlatformDraft}.`,
+        role: `Penulis Script Affiliate: ${scriptInst}`,
+      });
+      pipelineStages.push({
+        label: "Tahap 1 · Script & Hook",
+        pool: "muse_text",
+        member: mk,
+        memberAlias: writer.alias || "Muse Teks",
+        instruction: scriptInst,
+        approved: false,
       });
     }
 
@@ -1390,9 +1741,18 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
       const mk = { providerId: vAcc.providerId, uuid: vAcc.uuid };
       members.push(mk);
       seen.add(k);
+      const vidInst = `Render klip video affiliate vertikal 9:16 Variasi #${i + 1} untuk "${prod}" mengikuti naskah & foto referensi yang sudah di-ACC di atas (gaya ${affHookDraft}, sudut kamera & pembuka unik anti-duplikat).`;
       roles.push({
         member: mk,
-        role: `Generator Video Affiliate Variasi #${i + 1}: Render klip video vertikal 9:16 unik untuk "${prod}" dengan gaya ${affHookDraft} (Sudut kamera & pembuka berbeda dari variasi lain agar anti-duplikat).`,
+        role: `Generator Video Affiliate Variasi #${i + 1}: ${vidInst}`,
+      });
+      pipelineStages.push({
+        label: `Tahap ${pipelineStages.length + 1} · Video #${i + 1}`,
+        pool: "muse_video",
+        member: mk,
+        memberAlias: vAcc.alias || `Muse Video ${i + 1}`,
+        instruction: vidInst,
+        approved: false,
       });
     }
 
@@ -1409,17 +1769,37 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
     hubState.affiliates.unshift(newCamp);
     saveHubState();
 
-    const prompt = [
-      `PROYEK VIDEO AFFILIATE PARALEL (${affVariationsDraft} VARIASI ANTI-DUPLIKAT)`,
-      `Produk: ${prod}`,
-      `Target Kanal: ${affPlatformDraft}`,
-      `Gaya Hook: ${affHookDraft}`,
-      `Poin Promo/Komisi: ${affNotesDraft || "Harga promo & kualitas terbaik"}`,
-      "",
-      "TUGAS:",
-      `1. Buat ${affVariationsDraft} variasi script 15 detik (Hook 3 detik pertama + Isi + CTA klik keranjang) beserta caption & hashtag.`,
-      `2. Masing-masing akun Muse Video langsung men-generate video vertikal 9:16 sesuai nomor variasinya.`,
-    ].join("\n");
+    const isStaged = affExecModeDraft === "staged" && pipelineStages.length > 0;
+    const prompt = isStaged
+      ? [
+          `PROYEK VIDEO AFFILIATE BERTAHAP (TAHAP 1: NASKAH & KONSEP VISUAL)`,
+          `Produk: ${prod}`,
+          `Target Kanal: ${affPlatformDraft}`,
+          `Gaya Hook: ${affHookDraft}`,
+          `Poin Promo / Arahan Visual: ${affNotesDraft || "Harga promo & kualitas terbaik"}`,
+          ...(affAttachments.length > 0
+            ? [`Foto Produk / Referensi Terlampir: ${affAttachments.map((a) => a.name).join(", ")}`]
+            : []),
+          "",
+          `TUGAS TAHAP 1 UNTUK @${pipelineStages[0].memberAlias}:`,
+          pipelineStages[0].instruction,
+          "",
+          "Catatan: Akun Muse Video sedang standby menunggu Preview & ACC naskah dari user sebelum merender video.",
+        ].join("\n")
+      : [
+          `PROYEK VIDEO AFFILIATE PARALEL (${affVariationsDraft} VARIASI ANTI-DUPLIKAT)`,
+          `Produk: ${prod}`,
+          `Target Kanal: ${affPlatformDraft}`,
+          `Gaya Hook: ${affHookDraft}`,
+          `Poin Promo/Komisi: ${affNotesDraft || "Harga promo & kualitas terbaik"}`,
+          ...(affAttachments.length > 0
+            ? [`Foto Produk / Referensi Terlampir: ${affAttachments.map((a) => a.name).join(", ")}`]
+            : []),
+          "",
+          "TUGAS:",
+          `1. Buat ${affVariationsDraft} variasi script 15 detik (Hook 3 detik pertama + Isi + CTA klik keranjang) beserta caption & hashtag.`,
+          `2. Masing-masing akun Muse Video langsung men-generate video vertikal 9:16 sesuai nomor variasinya dan foto referensi.`,
+        ].join("\n");
 
     hubBusy = true;
     try {
@@ -1429,12 +1809,29 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
         "parallel",
         members,
         roles,
-        `Kampanye Affiliate ${affPlatformDraft}`,
-        prompt
+        `Kampanye Affiliate ${affPlatformDraft} • Produk: ${prod}${affNotesDraft ? ` | Arahan: ${affNotesDraft}` : ""}`,
+        prompt,
+        {
+          initialTargets: isStaged ? [pipelineStages[0].member] : members,
+          attachments: affAttachments.slice(),
+          pipeline:
+            pipelineStages.length > 0
+              ? {
+                  flowName: `Affiliate: ${prod}`,
+                  kind: "affiliate",
+                  currentStageIdx: 0,
+                  stages: pipelineStages,
+                  userInput: prod,
+                  styleNote: affNotesDraft.trim(),
+                  createdAtMs: Date.now(),
+                }
+              : null,
+        }
       );
       newCamp.groupId = gid;
       saveHubState();
       affProductDraft = "";
+      affAttachments = [];
     } catch (err) {
       hubNotice = "Gagal mengirim tugas affiliate: " + String(err);
       bridge.rerender();
@@ -1507,6 +1904,10 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
     }
     bridge.rerender();
   });
+  document.querySelector<HTMLSelectElement>("#bh-list-mode")?.addEventListener("change", (e) => {
+    listExecModeDraft = (e.target as HTMLSelectElement).value as "staged" | "parallel";
+    bridge.rerender();
+  });
 
   document.querySelector<HTMLTextAreaElement>("#bh-list-items")?.addEventListener("input", (e) => {
     listBatchTextDraft = (e.target as HTMLTextAreaElement).value;
@@ -1521,32 +1922,31 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
     listDriveDraft = (e.target as HTMLInputElement).value;
   });
 
-  document.querySelector<HTMLInputElement>("#bh-ss-upload")?.addEventListener("change", (e) => {
-    const file = (e.target as HTMLInputElement).files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const res = String(reader.result || "");
-      const comma = res.indexOf(",");
-      const b64 = comma >= 0 ? res.slice(comma + 1) : res;
-      uploadedCompetitorImage = {
-        name: file.name,
-        mimeType: file.type || "image/png",
-        dataBase64: b64,
-        size: file.size,
-      };
-      if (!listBatchTextDraft.trim()) {
-        listBatchTextDraft = file.name.replace(/\.[^/.]+$/, "").replace(/[-_]+/g, " ");
+  document.querySelector<HTMLInputElement>("#bh-ss-upload")?.addEventListener("change", async (e) => {
+    const input = e.target as HTMLInputElement;
+    uploadedCompetitorImages = await readUploadedFiles(input.files, uploadedCompetitorImages);
+    input.value = "";
+    if (!listBatchTextDraft.trim() && uploadedCompetitorImages[0]) {
+      listBatchTextDraft = uploadedCompetitorImages[0].name
+        .replace(/\.[^/.]+$/, "")
+        .replace(/[-_]+/g, " ");
+    }
+    hubNotice = `${uploadedCompetitorImages.length} foto referensi siap dikirim ke Agen!`;
+    bridge.rerender();
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-bh-del-list-att]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.bhDelListAtt);
+      if (idx >= 0 && idx < uploadedCompetitorImages.length) {
+        uploadedCompetitorImages.splice(idx, 1);
+        bridge.rerender();
       }
-      hubNotice = `Screenshot "${file.name}" siap dibedah!`;
-      bridge.rerender();
-    };
-    reader.readAsDataURL(file);
+    });
   });
 
   document.querySelector<HTMLButtonElement>("#bh-send-ss-direct")?.addEventListener("click", async () => {
     const snap = bridge.getSnapshot();
-    if (!snap || !uploadedCompetitorImage || hubBusy) return;
+    if (!snap || uploadedCompetitorImages.length === 0 || hubBusy) return;
     const museAccs = snap.accounts.filter((a) => a.providerId === "muse" && a.authState !== "logged_out");
     if (museAccs.length === 0) {
       hubNotice = "Login minimal 1 akun Muse terlebih dahulu untuk mengirim lampiran gambar langsung.";
@@ -1555,7 +1955,7 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
     }
     const target = museAccs[0];
     const prompt =
-      "Bedah screenshot etalase produk kompetitor terlampir! Buatkan paket produk baru kita yang jauh lebih menarik: (1) Analisis kelemahan visual kompetitor, (2) Konsep Desain Baru & 3 Slide Foto Mockup Etalase 1:1, (3) Prompt Video Produk 6 detik, (4) Judul Produk SEO Shopee High-CTR 120 karakter, dan (5) Deskripsi Produk lengkap anti-komplain.";
+      "Bedah foto/screenshot etalase produk terlampir! Buatkan paket produk baru kita yang jauh lebih menarik: (1) Analisis kelemahan visual kompetitor, (2) Konsep Desain Baru & 3 Slide Foto Mockup Etalase 1:1, (3) Prompt Video Produk 6 detik, (4) Judul Produk SEO Shopee High-CTR 120 karakter, dan (5) Deskripsi Produk lengkap anti-komplain.";
     hubBusy = true;
     try {
       await bridge.closeHubAndFocusAccount(target.providerId, target.uuid);
@@ -1563,10 +1963,10 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
         providerId: target.providerId,
         uuid: target.uuid,
         content: prompt,
-        attachments: [uploadedCompetitorImage],
+        attachments: uploadedCompetitorImages.slice(),
       });
       bridge.applySnapshot(next);
-      uploadedCompetitorImage = null;
+      uploadedCompetitorImages = [];
     } catch (err) {
       hubNotice = "Gagal mengirim screenshot: " + String(err);
       bridge.rerender();
@@ -1596,7 +1996,7 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
         marketplace: listMarketDraft,
         price: listPriceDraft,
         assetLink: listDriveDraft,
-        seoDesc: "Sedang diracik secara paralel oleh Agen Muse di Grup Chat...",
+        seoDesc: "Sedang diracik oleh Agen di Ruang Produksi (Preview & ACC)...",
         status: "dispatched",
       });
     }
@@ -1616,10 +2016,13 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
       }
     }
 
-    const members: AccountKey[] = uniqueWorkers
-      .slice(0, Math.max(1, Math.min(5, lines.length)))
-      .map((a) => ({ providerId: a.providerId, uuid: a.uuid }));
+    const pickedWorkers = uniqueWorkers.slice(0, Math.max(1, Math.min(5, lines.length)));
+    const members: AccountKey[] = pickedWorkers.map((a) => ({
+      providerId: a.providerId,
+      uuid: a.uuid,
+    }));
 
+    const pipelineStages: HubGroupPipelineStage[] = [];
     const roles: GroupMemberRole[] = members.map((m, idx) => {
       const assignedItems = lines.filter((_, li) => li % members.length === idx);
       const spec =
@@ -1628,9 +2031,18 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
           : listCategoryDraft === "music"
             ? "Buat Judul Track, Tag Genre/Mood/BPM/Key, Deskripsi Lisensi Komersial BeatStars/SoundOn, & Prompt Artwork Album 3000px"
             : "Buat Judul SEO Shopee 120 Karakter, Deskripsi Bullet Anti-Komplain, Teks 3 Slide Mockup, & Prompt Video Cover 6 Detik";
+      const inst = `Fokus kerjakan item berikut -> [${assignedItems.join(" | ")}]. ${spec}.`;
+      pipelineStages.push({
+        label: `Tahap ${idx + 1} · ${pickedWorkers[idx]?.alias || `Agen #${idx + 1}`}`,
+        pool: "muse_text",
+        member: m,
+        memberAlias: pickedWorkers[idx]?.alias || `Agen #${idx + 1}`,
+        instruction: inst,
+        approved: false,
+      });
       return {
         member: m,
-        role: `Agen Listing Paralel #${idx + 1}: Fokus kerjakan item berikut -> [${assignedItems.join(" | ")}]. ${spec}.`,
+        role: `Agen Listing #${idx + 1}: ${inst}`,
       };
     });
 
@@ -1641,12 +2053,29 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
           ? "LAGU & BEATPACK"
           : "PRODUK SHOPEE / TIKTOK";
 
-    const prompt = [
-      `BATCH LISTING PARALEL MULTI-AGEN (${catTitle})`,
-      `Target Marketplace Gratis: ${listMarketDraft} | Harga Referensi: Rp ${listPriceDraft}`,
-      "Setiap agen silakan langsung kerjakan item bagiannya sesuai peran masing-masing secara lengkap & siap copy-paste ke toko:",
-      ...lines.map((l, idx) => `${idx + 1}. ${l} (Agen #${(idx % Math.max(1, members.length)) + 1})`),
-    ].join("\n");
+    const isStaged = listExecModeDraft === "staged" && pipelineStages.length > 0;
+    const prompt = isStaged
+      ? [
+          `PRODUKSI LISTING BERTAHAP — TAHAP 1 (${catTitle})`,
+          `Target Marketplace Gratis: ${listMarketDraft} | Harga Referensi: Rp ${listPriceDraft}`,
+          ...(uploadedCompetitorImages.length > 0
+            ? [`Foto Referensi Terlampir: ${uploadedCompetitorImages.map((a) => a.name).join(", ")}`]
+            : []),
+          "",
+          `TUGAS TAHAP 1 UNTUK @${pipelineStages[0].memberAlias}:`,
+          pipelineStages[0].instruction,
+          "",
+          "Catatan: Agen lain standby menunggu Preview & ACC tahap 1.",
+        ].join("\n")
+      : [
+          `BATCH LISTING PARALEL MULTI-AGEN (${catTitle})`,
+          `Target Marketplace Gratis: ${listMarketDraft} | Harga Referensi: Rp ${listPriceDraft}`,
+          ...(uploadedCompetitorImages.length > 0
+            ? [`Foto Referensi Terlampir: ${uploadedCompetitorImages.map((a) => a.name).join(", ")}`]
+            : []),
+          "Setiap agen silakan langsung kerjakan item bagiannya sesuai peran masing-masing secara lengkap & siap copy-paste ke toko:",
+          ...lines.map((l, idx) => `${idx + 1}. ${l} (Agen #${(idx % Math.max(1, members.length)) + 1})`),
+        ].join("\n");
 
     hubBusy = true;
     try {
@@ -1657,9 +2086,25 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
         members,
         roles,
         `Target Etalase: ${listMarketDraft}`,
-        prompt
+        prompt,
+        {
+          initialTargets: isStaged ? [pipelineStages[0].member] : members,
+          attachments: uploadedCompetitorImages.slice(),
+          pipeline:
+            pipelineStages.length > 0
+              ? {
+                  flowName: `Listing ${catTitle}`,
+                  kind: "listing",
+                  currentStageIdx: 0,
+                  stages: pipelineStages,
+                  userInput: lines.join(", "),
+                  createdAtMs: Date.now(),
+                }
+              : null,
+        }
       );
       listBatchTextDraft = "";
+      uploadedCompetitorImages = [];
     } catch (err) {
       hubNotice = "Gagal membagi tugas batch listing: " + String(err);
       bridge.rerender();

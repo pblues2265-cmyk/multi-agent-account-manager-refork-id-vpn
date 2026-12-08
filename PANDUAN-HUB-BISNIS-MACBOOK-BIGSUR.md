@@ -99,3 +99,21 @@ Daripada membayar aplikasi penjadwal sosmed bulanan ($30–$99/bln), gunakan fit
      - **Meta Business Suite (`FB-IG`):** Jadwalkan 1 video Reels untuk tayang otomatis ke **Facebook Page/FB Pro & Instagram Reels sekaligus** (gratis untuk 1–4 minggu ke depan).
      - **TikTok Studio (`TikTok`):** Unggah video, tekan `Cmd + V` untuk menempel caption, tautkan produk Keranjang Kuning, lalu pilih tombol **Schedule / Jadwalkan**.
      - **YouTube Studio (`YTStudio`):** Unggah video musik panjang atau Shorts, tekan `Cmd + V`, lalu atur tanggal tayang di menu **Schedule**.
+
+---
+
+## Bagian 7 — Pembaruan Khusus MacBook Pro 2013 Big Sur (Anti-Macet Muse, Preview/Revisi/ACC & Grup Tim)
+
+1. **Login Muse Anti-Macet (Solusi Tombol Continue Abu-Abu di Big Sur):**
+   - WebKit/Safari 14 bawaan macOS Big Sur tidak kompatibel dengan halaman login modern `muse.ai` sehingga tombol *Continue* sering tetap abu-abu/tidak bisa diklik.
+   - Sekarang klik **Tambah Akun Muse** atau buka kartu akun Muse → klik **"1. Buka muse.ai di Chrome / Browser Modern"** (aplikasi otomatis membuka Chrome/Firefox/Brave jika terpasang) → login di sana → salin Cookie via **Cookie-Editor (Export JSON)** atau DevTools **Copy as cURL** → klik **"2. Tempel dari Clipboard & Verifikasi ⚡"**. Akun Muse langsung aktif dalam mode Native Ringan!
+2. **Alur Fleksibel: Preview → Revisi + Foto Referensi → ACC → Tahap Berikutnya (Semua Alur):**
+   - Semua alur di **Hub Bisnis** (*Alur Bisnis*, *Affiliate Video*, dan *Multi-Muse Listing*) kini default memakai mode **Bertahap + Preview & ACC** serta mendukung **Unggah Foto Produk / Referensi Visual**.
+   - Setiap hasil agen (video, gambar, maupun naskah) di Grup Chat maupun Chat Langsung dilengkapi 3 tombol langsung:
+     - **`👁️ Preview & ACC`**: Memutar video/melihat gambar dalam layar penuh (dengan tombol Unduh) sebelum Anda menyetujui.
+     - **`✏️ Revisi + Foto`**: Meminta agen yang sama memperbaiki hasil pertama lengkap dengan arahan koreksi + lampiran foto referensi baru.
+     - **`✅ ACC & Lanjut Tahap →`**: Menyimpan hasil final ke Konteks Grup agar dibaca agen berikutnya dan langsung melanjutkannya ke tahap selanjutnya (atau kirim ke **Auto-Post**).
+3. **Menu Baru `Grup Tim` (Mention & Standby):**
+   - Klik ikon **`Grup Tim`** di bilah navigasi kiri untuk membuat grup berisi beberapa agen (misal **Grup Konten** — tersedia tombol 1-klik **"+ Buat Grup Konten"** maupun **"+ Grup Kustom"**).
+   - Di dalam grup, klik chip **`@NamaAgen`** (atau ketik `@` di kotak pesan) untuk memerintah agen tertentu saja. Agen lain di dalam grup **otomatis membaca seluruh riwayat percakapan & hasil ACC** dan tetap **Standby** menunggu giliran perintah tanpa ikut membalas sebelum dipanggil.
+
