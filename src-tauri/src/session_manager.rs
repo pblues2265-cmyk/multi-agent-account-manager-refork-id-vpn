@@ -23143,7 +23143,9 @@ impl SessionManager {
       .iter()
       .position(|m| m.id == msg_id)
       .unwrap_or(group.messages.len());
-    if group.workflow_mode == GroupWorkflowMode::Review && stage_clean.is_some() {
+    if (group.workflow_mode == GroupWorkflowMode::Review && stage_clean.is_some())
+      || (group.workflow_mode == GroupWorkflowMode::Parallel && stage_clean.is_none())
+    {
       if let Some(user_pos) = group.messages.iter().position(|m| m.id == user_msg_id) {
         cutoff = cutoff.min(user_pos);
       }
@@ -23196,7 +23198,7 @@ impl SessionManager {
           let label = if is_hark || raw_speaker.contains('@') {
             "已知参考".to_string()
           } else {
-            format!("@{raw_speaker}")
+            format!("参考（{raw_speaker}）")
           };
           Some(format!("- {label}: {snip}{media_note}"))
         }
@@ -23237,7 +23239,7 @@ impl SessionManager {
       }
 
       let mut user_parts: Vec<String> = Vec::new();
-      if !history_lines.is_empty() {
+      if !is_hark && !history_lines.is_empty() {
         user_parts.push(format!(
           "[Riwayat Percakapan Grup / Konteks Agen Lain]\n{}",
           history_lines.join("\n")
@@ -23253,7 +23255,7 @@ impl SessionManager {
         ));
       }
 
-      user_parts.push(format!("Perintah / Pertanyaan Terbaru:\n{clean_question}"));
+      user_parts.push(format!("问题：\n{clean_question}"));
       let system_section = sys_sections.join("\n\n");
       let user_section = user_parts.join("\n\n");
       let full_prompt = if system_section.is_empty() {
