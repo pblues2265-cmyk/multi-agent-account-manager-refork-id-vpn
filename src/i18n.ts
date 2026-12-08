@@ -223,6 +223,7 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "仅账号管理页可以测试云端连接": "Only Account Manager can test cloud connection",
   "仅账号管理页可以推送云端同步": "Only Account Manager can push cloud sync",
   "已通过 Cookie 更新账号登录态并切换至原生轻量单聊": "Session updated via cookie and switched to native lightweight chat",
+  "Cookie 验证未通过，请确认已复制 muse.ai 的完整登录 Cookie（含 HttpOnly）或改用 Copy as cURL": "Cookie verification failed. Please copy full muse.ai cookies (including HttpOnly) via Cookie-Editor JSON or DevTools Copy as cURL.",
 };
 
 const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[]) => string]> = [
@@ -469,6 +470,7 @@ const BACKEND_EXACT_ID: Readonly<Record<string, string>> = {
   "仅账号管理页可以测试云端连接": "Hanya Pengelola Akun yang bisa menguji koneksi cloud",
   "仅账号管理页可以推送云端同步": "Hanya Pengelola Akun yang bisa mendorong sinkron cloud",
   "已通过 Cookie 更新账号登录态并切换至原生轻量单聊": "Sesi diperbarui lewat Cookie dan beralih ke mode obrolan ringan native",
+  "Cookie 验证未通过，请确认已复制 muse.ai 的完整登录 Cookie（含 HttpOnly）或改用 Copy as cURL": "Verifikasi Cookie gagal. Pastikan menyalin Cookie muse.ai lengkap (termasuk HttpOnly) lewat Cookie-Editor JSON atau Copy as cURL dari Chrome DevTools.",
 };
 
 const BACKEND_PATTERN_RULES_ID: ReadonlyArray<readonly [RegExp, (...args: string[]) => string]> = [

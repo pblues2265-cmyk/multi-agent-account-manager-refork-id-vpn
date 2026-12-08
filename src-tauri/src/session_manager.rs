@@ -4338,6 +4338,8 @@ pub struct ManagerSnapshot {
   pub custom_providers: Vec<CustomProviderRecord>,
   #[serde(default)]
   pub prompt_templates: Vec<PromptTemplate>,
+  #[serde(default)]
+  pub legacy_webkit: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5009,9 +5011,29 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
+  #[cfg(target_os = "macos")]
+  fn is_legacy_macos_webkit() -> bool {
+    !platform::supports_macos_14_data_store()
+  }
+
+  #[cfg(not(target_os = "macos"))]
+  fn is_legacy_macos_webkit() -> bool {
+    false
+  }
+
   pub fn new(app_data_dir: PathBuf) -> Self {
     let store_path = app_data_dir.join("accounts.json");
-    let loaded = load_or_migrate_store(&store_path);
+    let mut loaded = load_or_migrate_store(&store_path);
+    if Self::is_legacy_macos_webkit() {
+      for acc in &mut loaded.store.accounts {
+        if acc.provider_id.is_muse()
+          && acc.auth_state != AuthState::Authenticated
+          && !acc.lightweight_chat
+        {
+          acc.lightweight_chat = true;
+        }
+      }
+    }
     crate::providers::sync_custom_providers(&loaded.store.custom_providers);
     let initial_minimize = loaded.store.settings.minimize_to_tray;
     let initial_auto_approve = loaded.store.settings.auto_approve;
@@ -5500,6 +5522,7 @@ impl SessionManager {
       protocol_capture_enabled: locked.protocol_capture_enabled,
       custom_providers: locked.store.custom_providers.clone(),
       prompt_templates: locked.store.prompt_templates.clone(),
+      legacy_webkit: Self::is_legacy_macos_webkit(),
     }
   }
 
@@ -6505,7 +6528,9 @@ impl SessionManager {
         },
         cookie_expires_at_ms: None,
         cookie_session_only: false,
-        lightweight_chat: provider_id.is_xiaodou() || provider_id.is_dot(),
+        lightweight_chat: provider_id.is_xiaodou()
+          || provider_id.is_dot()
+          || (Self::is_legacy_macos_webkit() && provider_id.is_muse()),
         cue_agents: Vec::new(),
         active_cue_agent_uid: None,
       };
@@ -8068,12 +8093,14 @@ impl SessionManager {
         return self.refresh_lightweight_account_status(app, key, true).await;
       }
       if provider_id.is_muse() || provider_id.is_hark() {
-        let _ = self
-          .refresh_lightweight_account_status(app, key.clone(), false)
+        let verify_res = self
+          .refresh_lightweight_account_status(app, key.clone(), true)
           .await;
-        let switch_to_native = {
+        let verify_notice = verify_res.as_ref().ok().and_then(|s| s.notice.clone());
+        let outcome = {
           let mut locked = self.inner.lock().await;
           let mut use_native = false;
+          let mut keep_native_on_fail = false;
           let mut store_dirty = false;
           if let Some(acc) = locked
             .store
@@ -8082,12 +8109,14 @@ impl SessionManager {
             .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
           {
             if acc.auth_state == AuthState::Authenticated {
-              #[cfg(target_os = "macos")]
-              if !platform::supports_macos_14_data_store() && !acc.lightweight_chat {
+              if Self::is_legacy_macos_webkit() && !acc.lightweight_chat {
                 acc.lightweight_chat = true;
                 store_dirty = true;
               }
               use_native = acc.lightweight_chat;
+            } else {
+              keep_native_on_fail =
+                acc.lightweight_chat || (Self::is_legacy_macos_webkit() && provider_id.is_muse());
             }
           }
           if store_dirty {
@@ -8110,9 +8139,23 @@ impl SessionManager {
             self.emit_snapshot(app, &snap);
             return Ok(snap);
           }
+          if keep_native_on_fail {
+            let err_msg = match verify_res {
+              Err(e) => e,
+              Ok(_) => verify_notice.unwrap_or_else(|| {
+                "Cookie 验证未通过，请确认已复制 muse.ai 的完整登录 Cookie（含 HttpOnly）或改用 Copy as cURL"
+                  .to_string()
+              }),
+            };
+            locked.notice = Some(err_msg.clone());
+            let snap = Self::snapshot_from_locked(&locked);
+            drop(locked);
+            self.emit_snapshot(app, &snap);
+            return Err(err_msg);
+          }
           false
         };
-        let _ = switch_to_native;
+        let _ = outcome;
       }
 
       if was_active || was_warm {
@@ -11260,6 +11303,7 @@ impl SessionManager {
   fn uses_native_direct_stage(acc: &AccountRecord) -> bool {
     acc.provider_id.is_xiaodou()
       || acc.provider_id.is_dot()
+      || (Self::is_legacy_macos_webkit() && acc.provider_id.is_muse() && acc.lightweight_chat)
       || (acc.auth_state == AuthState::Authenticated
         && (acc.provider_id.is_cue()
           || ((acc.provider_id.is_hark() || acc.provider_id.is_muse())
@@ -16625,7 +16669,8 @@ impl SessionManager {
           key.provider_id.is_cue() && acc.auth_state != AuthState::Authenticated,
           (key.provider_id.is_xiaodou()
             || key.provider_id.is_dot()
-            || (cfg!(mobile) && (key.provider_id.is_hark() || key.provider_id.is_muse())))
+            || (cfg!(mobile) && (key.provider_id.is_hark() || key.provider_id.is_muse()))
+            || (Self::is_legacy_macos_webkit() && key.provider_id.is_muse()))
             && acc.lightweight_chat
             && acc.auth_state != AuthState::Authenticated,
           acc.auth_state != AuthState::Authenticated

@@ -1082,4 +1082,12 @@ export const english = {
   "- 观点{0}: {1}": "- Point {0}: {1}",
   "[附件: {0}]": "[Attachment: {0}]",
   "叠号": "Muse Talk",
+  "Muse 原生协议账号": "Muse Native Protocol Account",
+  "当前 macOS 系统内置 WebKit 版本较旧，无法正常渲染 muse.ai 网页。请先在 Chrome 或 Safari 中登录 muse.ai，然后粘贴完整 Cookie（推荐 Cookie-Editor 导出 JSON，或在开发者工具 Network 中 Copy as cURL）即可直接进入原生轻量对话。": "This macOS system WebKit is too old to render muse.ai web pages. Sign in to muse.ai in Chrome or Safari first, then paste your full cookies (Cookie-Editor JSON or DevTools Network \"Copy as cURL\") to enter Native Lightweight Chat directly.",
+  "打开浏览器登录 muse.ai": "Open muse.ai in Browser",
+  "粘贴 Muse Cookie（支持 Cookie-Editor JSON / Copy as cURL / Cookie Header）": "Paste Muse Cookie (Cookie-Editor JSON / Copy as cURL / Cookie Header)",
+  "粘贴 Cookie-Editor 导出的 JSON、DevTools 的 Copy as cURL，或完整 Cookie Header（需包含 HttpOnly 会话 Cookie）…": "Paste Cookie-Editor JSON, DevTools Copy as cURL, or full Cookie header (must include HttpOnly session cookies)…",
+  "验证并进入原生对话": "Verify & Enter Native Chat",
+  "仍要尝试网页端模式": "Try WebView mode anyway",
+  "请先粘贴 muse.ai 的 Cookie 或 Copy as cURL 内容": "Paste your muse.ai cookies or Copy as cURL first",
 } as const;

@@ -378,6 +378,7 @@ export interface ManagerSnapshot {
   protocolCaptureEnabled?: boolean;
   customProviders?: CustomProviderRecord[];
   promptTemplates?: PromptTemplate[];
+  legacyWebkit?: boolean;
 }
 
 export interface UpdateCheckResult {

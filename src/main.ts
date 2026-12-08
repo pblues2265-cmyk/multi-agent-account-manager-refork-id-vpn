@@ -477,6 +477,7 @@ let xiaodouQrState: XiaodouQrState | null = null;
 let xiaodouQrPollTimer: number | null = null;
 let xiaodouQrPollingInflight = false;
 let xiaodouCookieDraft = "";
+let museCookieDraft = "";
 let xiaodouLoginTab: "sms" | "qr" | "cookie" = "sms";
 let xiaodouSmsHint = "";
 
@@ -7050,6 +7051,9 @@ function renderDownloadToast(): string {
 function usesNativeDirectStage(acc: AccountRecord | undefined): boolean {
   if (!acc) return false;
   if (acc.providerId === "xiaodou" || acc.providerId === "dot") return true;
+  if (snapshot?.legacyWebkit && acc.providerId === "muse" && Boolean(acc.lightweightChat)) {
+    return true;
+  }
   if (acc.authState !== "authenticated") return false;
   return (
     acc.providerId === "cue" ||
@@ -7898,6 +7902,42 @@ function renderNativeDirectStageCard(
     `;
   }
 
+  if (acc.providerId === "muse") {
+    return `
+      <div class="${isModal ? "modal-card cue-stage-modal" : "stage-card cue-stage-card"}" data-muse-uuid="${escapeHtml(acc.uuid)}">
+        ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">${tHtml("Muse 原生协议账号")}</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="${tHtml("关闭")}">✕</button></div>` : ""}
+        ${avatarHtml}
+        <div class="cue-stage-heading">
+          <div class="placeholder-title">${escapeHtml(localizeAccountAlias(acc.alias))}</div>
+          ${authBadge}
+        </div>
+        <div class="placeholder-desc">
+          ${tHtml("当前 macOS 系统内置 WebKit 版本较旧，无法正常渲染 muse.ai 网页。请先在 Chrome 或 Safari 中登录 muse.ai，然后粘贴完整 Cookie（推荐 Cookie-Editor 导出 JSON，或在开发者工具 Network 中 Copy as cURL）即可直接进入原生轻量对话。")}
+        </div>
+        <div class="cue-stage-actions">
+          <button id="muse-open-browser-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("打开浏览器登录 muse.ai")}</button>
+        </div>
+        <div class="cue-token-box">
+          <div class="cue-token-head">
+            <span>${tHtml("粘贴 Muse Cookie（支持 Cookie-Editor JSON / Copy as cURL / Cookie Header）")}</span>
+          </div>
+          <textarea id="muse-cookie-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml("粘贴 Cookie-Editor 导出的 JSON、DevTools 的 Copy as cURL，或完整 Cookie Header（需包含 HttpOnly 会话 Cookie）…")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(museCookieDraft)}</textarea>
+          <div class="cue-stage-actions">
+            <button id="muse-import-cookie-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("验证并进入原生对话")}</button>
+          </div>
+        </div>
+        <div class="cue-meta-rows">
+          ${effectiveProxy ? `<div class="modal-hint">${tHtml("协议代理：")}<code>${escapeHtml(effectiveProxy)}</code></div>` : ""}
+        </div>
+        ${cueStageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
+        <div class="cue-stage-danger-row" style="gap: 14px;">
+          <button id="muse-try-webview-btn" class="mini-link-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("仍要尝试网页端模式")}</button>
+          <button class="mini-link-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("移除该账号")}</button>
+        </div>
+      </div>
+    `;
+  }
+
   const primaryActions = supportsNativeSheet
     ? `
         <div class="cue-stage-actions">
@@ -8091,7 +8131,14 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
       (a) => a.providerId === provider.id && a.uuid === state.activeAccount?.uuid
     );
     if (usesNativeDirectStage(activeAcc)) {
-      return renderNativeDirectStageCard(state, provider, activeAcc!, false);
+      if (activeAcc!.authState === "authenticated") {
+        return renderNativeDirectStageCard(state, provider, activeAcc!, false);
+      }
+      return `
+        <main class="right-placeholder">
+          ${renderNativeDirectStageCard(state, provider, activeAcc!, false)}
+        </main>
+      `;
     }
   }
 
@@ -12860,6 +12907,43 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           rawCookies: raw,
         });
         clearXiaodouAuthDrafts();
+      });
+    });
+
+    document.querySelector("#muse-open-browser-btn")?.addEventListener("click", () => {
+      void callCommand("open_official_site", { providerId: "muse" });
+    });
+
+    const museCookieInput = document.querySelector<HTMLTextAreaElement>("#muse-cookie-input");
+    museCookieInput?.addEventListener("input", () => {
+      museCookieDraft = museCookieInput.value;
+      cueStageError = "";
+    });
+
+    document.querySelector("#muse-import-cookie-btn")?.addEventListener("click", () => {
+      const raw = museCookieDraft.trim();
+      if (!raw) {
+        cueStageError = t("请先粘贴 muse.ai 的 Cookie 或 Copy as cURL 内容");
+        rerenderPreservingScroll();
+        return;
+      }
+      void runCueStageAction(async () => {
+        snapshot = await invoke<ManagerSnapshot>("import_account_cookies", {
+          providerId: "muse",
+          uuid: activeCueUuid,
+          rawCookies: raw,
+        });
+        museCookieDraft = "";
+      });
+    });
+
+    document.querySelector("#muse-try-webview-btn")?.addEventListener("click", () => {
+      void runCueStageAction(async () => {
+        snapshot = await invoke<ManagerSnapshot>("set_account_lightweight_chat", {
+          providerId: "muse",
+          uuid: activeCueUuid,
+          enabled: false,
+        });
       });
     });
 

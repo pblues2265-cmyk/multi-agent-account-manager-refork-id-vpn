@@ -1778,6 +1778,83 @@ pub fn build_macos_legacy_webkit_compat_init_js() -> &'static str {
           return out;
         };
       }
+      if (typeof Set.prototype.symmetricDifference !== 'function') {
+        Set.prototype.symmetricDifference = function(other) {
+          const out = new Set(this);
+          for (const v of other) {
+            if (out.has(v)) out.delete(v);
+            else out.add(v);
+          }
+          return out;
+        };
+      }
+      if (typeof Set.prototype.isSubsetOf !== 'function') {
+        Set.prototype.isSubsetOf = function(other) {
+          for (const v of this) if (!other.has(v)) return false;
+          return true;
+        };
+      }
+      if (typeof Set.prototype.isSupersetOf !== 'function') {
+        Set.prototype.isSupersetOf = function(other) {
+          for (const v of other) if (!this.has(v)) return false;
+          return true;
+        };
+      }
+      if (typeof Set.prototype.isDisjointFrom !== 'function') {
+        Set.prototype.isDisjointFrom = function(other) {
+          for (const v of this) if (other.has(v)) return false;
+          return true;
+        };
+      }
+    }
+
+    if (typeof Map !== 'undefined' && typeof Map.groupBy !== 'function') {
+      Map.groupBy = function(items, cb) {
+        const out = new Map();
+        let i = 0;
+        for (const item of items) {
+          const k = cb(item, i++);
+          let arr = out.get(k);
+          if (!arr) { arr = []; out.set(k, arr); }
+          arr.push(item);
+        }
+        return out;
+      };
+    }
+
+    if (typeof Promise.try !== 'function') {
+      Promise.try = function(fn, ...args) {
+        return new Promise((resolve) => resolve(fn(...args)));
+      };
+    }
+
+    if (typeof URL !== 'undefined') {
+      if (typeof URL.canParse !== 'function') {
+        URL.canParse = function(url, base) {
+          try { new URL(url, base); return true; } catch (_) { return false; }
+        };
+      }
+      if (typeof URL.parse !== 'function') {
+        URL.parse = function(url, base) {
+          try { return new URL(url, base); } catch (_) { return null; }
+        };
+      }
+    }
+
+    if (typeof RegExp.escape !== 'function') {
+      RegExp.escape = function(str) {
+        return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      };
+    }
+
+    if (typeof Element !== 'undefined' && Element.prototype && typeof Element.prototype.checkVisibility !== 'function') {
+      Element.prototype.checkVisibility = function() {
+        try {
+          if (!this.isConnected) return false;
+          const st = getComputedStyle(this);
+          return st.display !== 'none' && st.visibility !== 'hidden' && st.visibility !== 'collapse';
+        } catch (_) { return true; }
+      };
     }
 
     // Safari 14.0-15.3 lacks CSS @layer support (drops Tailwind v4 stylesheets completely).
@@ -1813,7 +1890,7 @@ pub fn build_macos_legacy_webkit_compat_init_js() -> &'static str {
           out += unwrapCssLayers(inner) ?? inner;
           i = k;
         }
-        return out;
+        return out.replace(/,::backdrop\b/g, '');
       };
 
       const processed = new WeakSet();
@@ -2969,7 +3046,9 @@ pub fn parse_imported_cookies(
         );
       }
     } else {
-      for segment in trimmed.split([';', '\r', '\n']) {
+      let effective_header = extract_cookie_header_from_curl(trimmed);
+      let source_str = effective_header.as_deref().unwrap_or(trimmed);
+      for segment in source_str.split([';', '\r', '\n']) {
         let mut s = segment.trim();
         if s.is_empty() {
           continue;
@@ -3018,6 +3097,126 @@ pub fn parse_imported_cookies(
     return Err("未解析到适用于当前服务的有效 Cookie，请检查粘贴格式或域名".to_string());
   }
   Ok(out)
+}
+
+fn extract_cookie_header_from_curl(raw: &str) -> Option<String> {
+  let trimmed = raw.trim();
+  let looks_like_curl = trimmed
+    .get(..5)
+    .is_some_and(|p| p.eq_ignore_ascii_case("curl "))
+    || trimmed.contains(" -b ")
+    || trimmed.contains("\n  -b ")
+    || trimmed.contains("--cookie ")
+    || trimmed.contains("-H 'cookie:")
+    || trimmed.contains("-H 'Cookie:")
+    || trimmed.contains("-H \"cookie:")
+    || trimmed.contains("-H \"Cookie:");
+  if !looks_like_curl {
+    return None;
+  }
+
+  let bytes = trimmed.as_bytes();
+  let len = bytes.len();
+  let mut tokens: Vec<String> = Vec::new();
+  let mut i = 0;
+  while i < len {
+    while i < len && bytes[i].is_ascii_whitespace() {
+      i += 1;
+    }
+    if i >= len {
+      break;
+    }
+    if bytes[i] == b'\\' && i + 1 < len && (bytes[i + 1] == b'\n' || bytes[i + 1] == b'\r') {
+      i += 2;
+      continue;
+    }
+    let mut tok = String::new();
+    while i < len && !bytes[i].is_ascii_whitespace() {
+      let b = bytes[i];
+      if b == b'\'' {
+        i += 1;
+        while i < len && bytes[i] != b'\'' {
+          tok.push(bytes[i] as char);
+          i += 1;
+        }
+        if i < len {
+          i += 1;
+        }
+      } else if b == b'"' {
+        i += 1;
+        while i < len && bytes[i] != b'"' {
+          if bytes[i] == b'\\' && i + 1 < len {
+            i += 1;
+          }
+          tok.push(bytes[i] as char);
+          i += 1;
+        }
+        if i < len {
+          i += 1;
+        }
+      } else if b == b'\\' && i + 1 < len {
+        i += 1;
+        if bytes[i] != b'\n' && bytes[i] != b'\r' {
+          tok.push(bytes[i] as char);
+        }
+        i += 1;
+      } else if b == b'^' && i + 1 < len {
+        i += 1;
+        tok.push(bytes[i] as char);
+        i += 1;
+      } else {
+        tok.push(b as char);
+        i += 1;
+      }
+    }
+    if !tok.is_empty() {
+      tokens.push(tok);
+    }
+  }
+
+  let mut collected: Vec<String> = Vec::new();
+  let mut idx = 0;
+  while idx < tokens.len() {
+    let t = tokens[idx].as_str();
+    if matches!(t, "-b" | "--cookie") {
+      if let Some(val) = tokens.get(idx + 1) {
+        let v = val.trim();
+        if !v.is_empty() {
+          collected.push(v.to_string());
+        }
+      }
+      idx += 2;
+      continue;
+    }
+    if let Some(rest) = t.strip_prefix("--cookie=") {
+      let v = rest.trim();
+      if !v.is_empty() {
+        collected.push(v.to_string());
+      }
+      idx += 1;
+      continue;
+    }
+    if matches!(t, "-H" | "--header") {
+      if let Some(val) = tokens.get(idx + 1) {
+        let v = val.trim();
+        if v.len() >= 7 && v[..7].eq_ignore_ascii_case("cookie:") {
+          let c = v[7..].trim();
+          if !c.is_empty() {
+            collected.push(c.to_string());
+          }
+        }
+      }
+      idx += 2;
+      continue;
+    }
+    idx += 1;
+  }
+
+  if collected.is_empty() {
+    None
+  } else {
+    Some(collected.join("; "))
+  }
 }
 
 fn is_valid_identity_email_str(s: &str) -> bool {

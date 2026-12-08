@@ -1065,4 +1065,12 @@ export const indonesian = {
   "- 观点{0}: {1}": "- Poin {0}: {1}",
   "[附件: {0}]": "[Lampiran: {0}]",
   "叠号": "Muse Talk",
+  "Muse 原生协议账号": "Akun Protokol Native Muse",
+  "当前 macOS 系统内置 WebKit 版本较旧，无法正常渲染 muse.ai 网页。请先在 Chrome 或 Safari 中登录 muse.ai，然后粘贴完整 Cookie（推荐 Cookie-Editor 导出 JSON，或在开发者工具 Network 中 Copy as cURL）即可直接进入原生轻量对话。": "WebKit bawaan macOS ini terlalu lama untuk merender halaman muse.ai. Silakan masuk ke muse.ai di Chrome atau Safari dulu, lalu tempel Cookie lengkap (JSON dari Cookie-Editor, atau Copy as cURL dari Chrome DevTools → Network) untuk langsung masuk ke mode Chat Native.",
+  "打开浏览器登录 muse.ai": "Buka muse.ai di Browser",
+  "粘贴 Muse Cookie（支持 Cookie-Editor JSON / Copy as cURL / Cookie Header）": "Tempel Cookie Muse (Cookie-Editor JSON / Copy as cURL / Cookie Header)",
+  "粘贴 Cookie-Editor 导出的 JSON、DevTools 的 Copy as cURL，或完整 Cookie Header（需包含 HttpOnly 会话 Cookie）…": "Tempel JSON dari Cookie-Editor, Copy as cURL dari Chrome DevTools, atau Cookie Header lengkap (wajib sertakan HttpOnly Cookie)…",
+  "验证并进入原生对话": "Verifikasi & Masuk Chat Native",
+  "仍要尝试网页端模式": "Coba mode WebView",
+  "请先粘贴 muse.ai 的 Cookie 或 Copy as cURL 内容": "Tempel Cookie muse.ai atau Copy as cURL terlebih dahulu",
 } as const;
