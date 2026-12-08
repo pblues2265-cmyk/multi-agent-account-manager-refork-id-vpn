@@ -60,6 +60,7 @@ import type {
   UpdateCheckResult,
   UpdateProgressEvent,
 } from "./types";
+import { bindBusinessHubEvents, renderBusinessHubModal } from "./business_hub";
 
 type AccountDraft = {
   draft: string;
@@ -371,7 +372,8 @@ type ModalMode =
       providerFilter: string;
       statusFilter: "all" | "alerts" | "available";
       refreshingAll?: boolean;
-    };
+    }
+  | { kind: "business-hub" };
 
 let directTopicsOpen = false;
 let pendingScrollMessageId: string | null = null;
@@ -2088,6 +2090,10 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
           <span class="wx-rail-icon">${ICON_POOL_RAIL}</span>
           <span class="wx-rail-label">${tHtml("代理池")}</span>
         </button>
+        <button id="rail-business-hub-btn" class="wx-rail-btn ${modal.kind === "business-hub" ? "active" : ""}" title="Hub Bisnis & Estafet A2A Gratis" type="button">
+          <span class="wx-rail-icon">${ICON_DASHBOARD}</span>
+          <span class="wx-rail-label">Hub Bisnis</span>
+        </button>
       </nav>
       <div class="wx-rail-footer">
         <button id="sync-btn" class="wx-rail-util-btn" title="${tHtml("跨设备多端加密同步")}" type="button">
@@ -2748,6 +2754,7 @@ function renderDesktopContactsTab(
       <button id="sort-quota-btn" class="wx-tool-chip" title="${tHtml("按剩余额度降序排列 {0}", escapeHtml(localizeProviderShortName(provider)))}" type="button">${ICON_SORT}<span>${tHtml("额度排序")}</span></button>
       <button id="sync-all-btn" class="wx-tool-chip" title="${tHtml("刷新全平台可用额度")}" type="button">${ICON_REFRESH}<span>${tHtml("刷额度")}</span></button>
       <button id="open-dashboard-btn" class="wx-tool-chip ${alertCount > 0 ? "has-alert" : ""}" title="${tHtml("额度与登录态总览看板")}" type="button"><span>${tHtml("总览")}</span>${alertCount > 0 ? `<span class="wx-tool-alert-dot">${alertCount > 99 ? "99+" : alertCount}</span>` : ""}</button>
+      <button id="open-business-hub-btn" class="wx-tool-chip" title="Hub Bisnis: Alur Manual, Affiliate Video, Multi-Muse Listing & Auto-Post" type="button"><span>Hub Bisnis</span></button>
       <button class="wx-tool-chip" data-desktop-quick-action="custom-provider" title="${tHtml("添加自定义隔离网页站点")}" type="button">${ICON_PLUS}<span>${tHtml("自定义站点")}</span></button>
     </div>
     <div class="wx-contacts-scroll-body">
@@ -6140,6 +6147,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </div>
     `;
   }
+  if (modal.kind === "business-hub") {
+    return renderBusinessHubModal(state, modalOverlayClass());
+  }
   if (modal.kind === "cue-auth") {
     const cueModal = modal;
     const modalPid = cueModal.providerId ?? "cue";
@@ -6927,6 +6937,14 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
               <span class="me-cell-sub">${tHtml("剩余额度、Cookie 有效期总览与一键切换")}</span>
             </span>
             ${collectDashboardAlertItems(state).length > 0 ? `<span class="me-update-badge">${tHtml("{0} 提醒", collectDashboardAlertItems(state).length)}</span>` : ""}
+            <span class="me-cell-arrow">›</span>
+          </button>
+          <button id="open-business-hub-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_BOLT}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">Hub Bisnis &amp; Estafet A2A</span>
+              <span class="me-cell-sub">Alur Manual, Affiliate Video, Multi-Muse Listing &amp; Auto-Post</span>
+            </span>
             <span class="me-cell-arrow">›</span>
           </button>
           <button id="open-custom-provider-btn" class="me-cell" type="button">
@@ -14759,6 +14777,58 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       contentDraft: "",
     });
   };
+
+  const openBusinessHubModal = async () => {
+    if (modal.kind === "business-hub") {
+      await setModal({ kind: "none" });
+      return;
+    }
+    if (modal.kind !== "none") return;
+    await setModal({ kind: "business-hub" });
+  };
+
+  document.querySelector("#rail-business-hub-btn")?.addEventListener("click", () => {
+    void openBusinessHubModal();
+  });
+  document.querySelector("#open-business-hub-btn")?.addEventListener("click", () => {
+    void openBusinessHubModal();
+  });
+
+  if (modal.kind === "business-hub") {
+    bindBusinessHubEvents({
+      getSnapshot: () => snapshot,
+      applySnapshot: (next) => {
+        snapshot = next;
+        syncViewModeFromSnapshot(snapshot);
+      },
+      rerender: () => {
+        rerenderPreservingScroll();
+      },
+      closeHubAndFocusGroup: async (groupId: string) => {
+        await setModal({ kind: "none" });
+        desktopTab = "chats";
+        viewMode = "groups";
+        mobileGroupListOpen = false;
+        clearUnreadForTarget(unreadKeyForGroup(groupId));
+        await callCommand("select_group_chat", { groupId });
+      },
+      closeHubAndFocusAccount: async (providerId: string, uuid: string) => {
+        await setModal({ kind: "none" });
+        desktopTab = "chats";
+        viewMode = "provider";
+        clearUnreadForTarget(unreadKeyForAccount(providerId, uuid));
+        const ok = await callCommand("switch_account", { providerId, uuid });
+        if (ok && isMobilePlatform(state.platform)) {
+          const refreshed = snapshot?.accounts.find(
+            (a) => a.providerId === providerId && a.uuid === uuid
+          );
+          if (usesNativeDirectStage(refreshed)) {
+            await setModal({ kind: "cue-auth", providerId, uuid });
+          }
+        }
+      },
+    });
+  }
 
   document.querySelector("#open-dashboard-btn")?.addEventListener("click", () => {
     void openDashboardModal();

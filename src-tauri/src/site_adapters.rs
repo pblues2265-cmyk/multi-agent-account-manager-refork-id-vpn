@@ -216,6 +216,47 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
       async_agent: true,
     },
     SiteAdapterConfig {
+      id: "gemini".to_string(),
+      name: "Google AI Pro · Gemini".to_string(),
+      host_patterns: svec(&["gemini.google.com", "*.gemini.google.com"]),
+      composer_selectors: svec(&[
+        "rich-textarea div.ql-editor[contenteditable=\"true\"]",
+        "rich-textarea [contenteditable=\"true\"]",
+        "div.ql-editor[contenteditable=\"true\"]",
+        "[contenteditable=\"true\"][role=\"textbox\"]",
+        "textarea",
+      ]),
+      send_button_selectors: svec(&[
+        "button.send-button",
+        "button[aria-label*=\"Send\" i]",
+        "button[aria-label*=\"Kirim\" i]",
+        "button[aria-label*=\"发送\"]",
+      ]),
+      stop_button_selectors: svec(&[
+        "button[aria-label*=\"Stop\" i]",
+        "button[aria-label*=\"Hentikan\" i]",
+        "button[aria-label*=\"停止\"]",
+      ]),
+      message_list_selectors: svec(&["infinite-scroller", "chat-window", "main"]),
+      assistant_message_selectors: svec(&[
+        "model-response message-content",
+        "message-content",
+        ".model-response-text",
+        "[data-message-author-role=\"assistant\"]",
+      ]),
+      new_chat_selectors: svec(&[
+        "a[aria-label*=\"New chat\" i]",
+        "button[aria-label*=\"New chat\" i]",
+        "button[aria-label*=\"Percakapan baru\" i]",
+      ]),
+      new_chat_url: Some("https://gemini.google.com/app".to_string()),
+      thread_url_patterns: svec(&["/app/"]),
+      transient_status_words: svec(&["Thinking", "Berpikir", "Menampilkan pemikiran", "正在思考"]),
+      chat_api_patterns: svec(&["/StreamGenerate", "/_/BardChatUi/"]),
+      prefer_enter_submit: true,
+      async_agent: true,
+    },
+    SiteAdapterConfig {
       id: "generic".to_string(),
       name: "通用适配兜底".to_string(),
       host_patterns: svec(&["*"]),
@@ -710,6 +751,7 @@ mod tests {
     assert_eq!(resolve_adapter_for_host(&dir, "muse.ai").id, "muse");
     assert_eq!(resolve_adapter_for_host(&dir, "sub.muse.ai").id, "muse");
     assert_eq!(resolve_adapter_for_host(&dir, "app.hark.com").id, "hark");
+    assert_eq!(resolve_adapter_for_host(&dir, "gemini.google.com").id, "gemini");
     assert_eq!(resolve_adapter_for_host(&dir, "unknown.example.org").id, "generic");
     let _ = fs::remove_dir_all(&dir);
   }

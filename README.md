@@ -13,6 +13,8 @@
 
 Aplikasi lintas platform (macOS / Windows / Android / iOS) berbasis Tauri 2 untuk isolasi multi-akun asisten AI dan perpindahan cepat antar akun; setelah diinstal, nama aplikasinya adalah **Muse Talk**.
 
+> **Baru — Hub Bisnis & Estafet A2A 100% Gratis (Edisi MacBook Pro 2013 macOS 11 Big Sur):** Dilengkapi Perakit Alur Bisnis Manual, Affiliate Video Generator, Multi-Muse Batch Listing (Produk Digital, Lagu & Shopee), Auto-Post Sosmed Gratis, serta adaptor bawaan Google AI Pro (`gemini.google.com`). Baca panduan pemakaian lengkapnya di **[PANDUAN-HUB-BISNIS-MACBOOK-BIGSUR.md](PANDUAN-HUB-BISNIS-MACBOOK-BIGSUR.md)**.
+
 ## Layanan yang Didukung & Fitur Utama
 
 | Layanan | Status | Keterangan |
