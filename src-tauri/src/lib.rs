@@ -1,3 +1,5 @@
+#[cfg(desktop)]
+mod chromium_bridge;
 mod group_transport;
 mod platform;
 mod protocol_client;
@@ -962,6 +964,7 @@ async fn update_app_settings(
   isolate_same_proxy_keep_alive: Option<bool>,
   silent_sync_interval_mins: Option<u16>,
   enable_protocol_transport: Option<bool>,
+  use_chromium_browser: Option<bool>,
   ui_zoom_percent: Option<u16>,
   reply_notification_enabled: Option<bool>,
   reply_sound_enabled: Option<bool>,
@@ -984,6 +987,7 @@ async fn update_app_settings(
       isolate_same_proxy_keep_alive,
       silent_sync_interval_mins,
       enable_protocol_transport,
+      use_chromium_browser,
       ui_zoom_percent,
       reply_notification_enabled,
       reply_sound_enabled,
@@ -1565,6 +1569,46 @@ async fn read_clipboard_text(
     return Err("仅账号管理页可以读取剪贴板".to_string());
   }
   platform::read_system_clipboard_text(&app).await
+}
+
+#[tauri::command]
+async fn start_muse_chromium_login(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以发起 Chrome/Brave 登录".to_string());
+  }
+  mgr.start_muse_chromium_login(&app, &uuid).await
+}
+
+#[tauri::command]
+async fn cancel_muse_chromium_login(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以取消登录".to_string());
+  }
+  mgr.cancel_muse_chromium_login(&app, &uuid).await
+}
+
+#[tauri::command]
+async fn open_account_in_chromium(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以在独立 Chrome/Brave 中打开账号".to_string());
+  }
+  mgr.open_account_in_chromium(&app, &provider_id, &uuid).await
 }
 
 #[tauri::command]
@@ -2153,6 +2197,9 @@ pub fn run() {
       delete_group_chat,
       send_group_message,
       read_clipboard_text,
+      start_muse_chromium_login,
+      cancel_muse_chromium_login,
+      open_account_in_chromium,
       retry_group_message,
       sync_group_message_reply,
       clear_group_messages,

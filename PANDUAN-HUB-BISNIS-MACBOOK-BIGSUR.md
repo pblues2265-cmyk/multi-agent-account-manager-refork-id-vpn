@@ -102,11 +102,17 @@ Daripada membayar aplikasi penjadwal sosmed bulanan ($30–$99/bln), gunakan fit
 
 ---
 
-## Bagian 7 — Pembaruan Khusus MacBook Pro 2013 Big Sur (Anti-Macet Muse, Preview/Revisi/ACC & Grup Tim)
+## Bagian 7 — Pembaruan Khusus MacBook Pro 2013 Big Sur (Chrome/Brave Terisolasi Semua Akun, Preview/Revisi/ACC & Grup Tim)
 
-1. **Login Muse Anti-Macet (Solusi Tombol Continue Abu-Abu di Big Sur):**
-   - WebKit/Safari 14 bawaan macOS Big Sur tidak kompatibel dengan halaman login modern `muse.ai` sehingga tombol *Continue* sering tetap abu-abu/tidak bisa diklik.
-   - Sekarang klik **Tambah Akun Muse** atau buka kartu akun Muse → klik **"1. Buka muse.ai di Chrome / Browser Modern"** (aplikasi otomatis membuka Chrome/Firefox/Brave jika terpasang) → login di sana → salin Cookie via **Cookie-Editor (Export JSON)** atau DevTools **Copy as cURL** → klik **"2. Tempel dari Clipboard & Verifikasi ⚡"**. Akun Muse langsung aktif dalam mode Native Ringan!
+1. **Browser Chrome / Brave Terisolasi untuk SEMUA Akun (Proxy/VPN & Timezone Otomatis Ikut!):**
+   - Di macOS 11 Big Sur, WebView/Safari 14 bawaan sering membuat tombol modern abu-abu/macet (termasuk halaman login `muse.ai`, Gemini, TikTok Studio, Meta Business Suite, Shopee) dan tidak mendukung proxy per-WebView.
+   - Sekarang **Mode Chrome / Brave Terisolasi** aktif secara default di Big Sur untuk **semua akun** (Muse, Google AI Pro, YouTube Studio, FB/IG, TikTok Studio, Shopee, Lynk.id, BeatStars, Hark, Cue, & Custom Sites):
+     - Setiap akun memakai folder profil Chrome/Brave terpisah (`profiles/<uuid>/chromium`) sehingga sesi & cookie tidak saling bercampur.
+     - **Proxy / VPN / WireGuard / Proxy Pool** tiap akun otomatis diteruskan ke jendela Chrome/Brave lewat jembatan proxy lokal (`--proxy-server`).
+     - **Timezone per akun** otomatis ikut (`TZ` + CDP `Emulation.setTimezoneOverride`).
+     - Cookie sesi otomatis disinkronkan di latar belakang ke Muse Talk.
+   - **Khusus Login Muse (1-Klik Otomatis):** Klik **⚡ Login Otomatis via Chrome / Brave (Proxy & Timezone Ikut)** → ketik email & login seperti biasa → begitu berhasil masuk dashboard Muse, Muse Talk otomatis menangkap sesi, menutup jendela login, dan langsung membuka **Chat Native Ringan** (tidak perlu salin Cookie manual!).
+   - Anda bisa menyalakan/mematikan mode Chrome/Brave kapan saja lewat **Pengaturan** atau **Hub Bisnis → Tab 1**, dan setiap akun punya tombol cepat **`🌐`** di sidebar, Detail Drawer, dan Hub Bisnis.
 2. **Alur Fleksibel: Preview → Revisi + Foto Referensi → ACC → Tahap Berikutnya (Semua Alur):**
    - Semua alur di **Hub Bisnis** (*Alur Bisnis*, *Affiliate Video*, dan *Multi-Muse Listing*) kini default memakai mode **Bertahap + Preview & ACC** serta mendukung **Unggah Foto Produk / Referensi Visual**.
    - Setiap hasil agen (video, gambar, maupun naskah) di Grup Chat maupun Chat Langsung dilengkapi 3 tombol langsung:
@@ -116,4 +122,3 @@ Daripada membayar aplikasi penjadwal sosmed bulanan ($30–$99/bln), gunakan fit
 3. **Menu Baru `Grup Tim` (Mention & Standby):**
    - Klik ikon **`Grup Tim`** di bilah navigasi kiri untuk membuat grup berisi beberapa agen (misal **Grup Konten** — tersedia tombol 1-klik **"+ Buat Grup Konten"** maupun **"+ Grup Kustom"**).
    - Di dalam grup, klik chip **`@NamaAgen`** (atau ketik `@` di kotak pesan) untuk memerintah agen tertentu saja. Agen lain di dalam grup **otomatis membaca seluruh riwayat percakapan & hasil ACC** dan tetap **Standby** menunggu giliran perintah tanpa ikut membalas sebelum dipanggil.
-

@@ -4342,6 +4342,8 @@ pub struct ManagerSnapshot {
   pub cue_browser_waiting_uuid: Option<String>,
   pub hark_browser_waiting_uuid: Option<String>,
   #[serde(default)]
+  pub muse_browser_waiting_uuid: Option<String>,
+  #[serde(default)]
   pub dot_browser_waiting_uuid: Option<String>,
   #[serde(default)]
   pub dot_oauth_authorize_url: Option<String>,
@@ -4354,6 +4356,8 @@ pub struct ManagerSnapshot {
   pub prompt_templates: Vec<PromptTemplate>,
   #[serde(default)]
   pub legacy_webkit: bool,
+  #[serde(default)]
+  pub detected_chromium_browser: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4600,6 +4604,7 @@ struct InnerState {
   pending_external_auth: Option<PendingExternalAuth>,
   cue_browser_waiting_uuid: Option<String>,
   hark_browser_waiting_uuid: Option<String>,
+  muse_browser_waiting_uuid: Option<String>,
   dot_browser_waiting_uuid: Option<String>,
   dot_oauth_authorize_url: Option<String>,
   xiaodou_pending_clear: HashSet<AccountKey>,
@@ -5120,6 +5125,7 @@ impl SessionManager {
         pending_external_auth: None,
         cue_browser_waiting_uuid: None,
         hark_browser_waiting_uuid: None,
+        muse_browser_waiting_uuid: None,
         dot_browser_waiting_uuid: None,
         dot_oauth_authorize_url: None,
         xiaodou_pending_clear: HashSet::new(),
@@ -5530,6 +5536,7 @@ impl SessionManager {
       account_errors,
       cue_browser_waiting_uuid: locked.cue_browser_waiting_uuid.clone(),
       hark_browser_waiting_uuid: locked.hark_browser_waiting_uuid.clone(),
+      muse_browser_waiting_uuid: locked.muse_browser_waiting_uuid.clone(),
       dot_browser_waiting_uuid: locked.dot_browser_waiting_uuid.clone(),
       dot_oauth_authorize_url: locked.dot_oauth_authorize_url.clone(),
       official_relay_url: crate::sync_bundle::official_relay_url(),
@@ -5537,6 +5544,18 @@ impl SessionManager {
       custom_providers: locked.store.custom_providers.clone(),
       prompt_templates: locked.store.prompt_templates.clone(),
       legacy_webkit: Self::is_legacy_macos_webkit(),
+      detected_chromium_browser: Self::detect_chromium_browser_name(),
+    }
+  }
+
+  fn detect_chromium_browser_name() -> Option<String> {
+    #[cfg(desktop)]
+    {
+      crate::chromium_bridge::find_chromium_binary().map(|(name, _)| name)
+    }
+    #[cfg(not(desktop))]
+    {
+      None
     }
   }
 
@@ -6242,12 +6261,17 @@ impl SessionManager {
           .accounts
           .iter()
           .find(|a| a.provider_id == slot.account_key.provider_id && a.uuid == slot.account_key.uuid)
-          .is_some_and(Self::uses_native_direct_stage);
+          .is_some_and(|a| {
+            Self::uses_native_direct_stage(a)
+              || Self::uses_chromium_workspace_stage(&locked.store.settings, a)
+          });
       let hiding_browser_wait = hiding_native_stage
         || (slot.account_key.provider_id.is_cue()
           && locked.cue_browser_waiting_uuid.as_deref() == Some(slot.account_key.uuid.as_str()))
         || (slot.account_key.provider_id.is_hark()
-          && locked.hark_browser_waiting_uuid.as_deref() == Some(slot.account_key.uuid.as_str()));
+          && locked.hark_browser_waiting_uuid.as_deref() == Some(slot.account_key.uuid.as_str()))
+        || (slot.account_key.provider_id.is_muse()
+          && locked.muse_browser_waiting_uuid.as_deref() == Some(slot.account_key.uuid.as_str()));
       if slot.committed && !hiding_browser_wait {
         locked
           .warm_pool
@@ -6872,7 +6896,8 @@ impl SessionManager {
         provider_id: provider_id.clone(),
         uuid: uuid.clone(),
       };
-      let native_stage = Self::uses_native_direct_stage(&locked.store.accounts[index]);
+      let native_stage = Self::uses_native_direct_stage(&locked.store.accounts[index])
+        || Self::uses_chromium_workspace_stage(&locked.store.settings, &locked.store.accounts[index]);
       let was_active = locked.active_slot.as_ref().is_some_and(|slot| slot.account_key == key);
       locked.prewarm_failed.remove(&key);
       if let Some(entry) = locked.warm_pool.remove(&key) {
@@ -8071,6 +8096,9 @@ impl SessionManager {
         if provider_id.is_hark() && locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
           locked.hark_browser_waiting_uuid = None;
         }
+        if provider_id.is_muse() && locked.muse_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+          locked.muse_browser_waiting_uuid = None;
+        }
         locked.account_page_errors.remove(&key);
         locked.prewarm_failed.remove(&key);
         locked.cookie_checked_at.remove(&key);
@@ -9137,6 +9165,435 @@ impl SessionManager {
     };
     self.emit_snapshot(app, &snap);
     Ok(snap)
+  }
+
+  pub async fn start_muse_chromium_login(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    #[cfg(not(desktop))]
+    {
+      let _ = (app, raw_uuid);
+      return Err("Login otomatis Chrome/Brave hanya tersedia di desktop".to_string());
+    }
+    #[cfg(desktop)]
+    {
+      let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "UUID akun tidak valid".to_string())?;
+      let (acc_alias, profile_dir, effective_proxy, effective_tz, needs_singbox) = {
+        let locked = self.inner.lock().await;
+        let acc = locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id.is_muse() && a.uuid == uuid)
+          .ok_or_else(|| "Akun Muse tidak ditemukan".to_string())?
+          .clone();
+        let effective_proxy = Self::resolve_account_effective_proxy(&locked.store, &acc)?;
+        let effective_tz = acc.timezone.clone().or_else(|| {
+          acc.proxy_pool_id.as_deref().and_then(|pid| {
+            locked
+              .store
+              .proxy_pools
+              .iter()
+              .find(|p| p.id == pid)
+              .and_then(|p| p.timezone.clone())
+          })
+        });
+        let needs_singbox = acc.proxy_pool_id.is_some() || acc.proxy_via_relay;
+        let profile_dir = locked.app_data_dir.join("profiles").join(&uuid);
+        (acc.alias, profile_dir, effective_proxy, effective_tz, needs_singbox)
+      };
+
+      if needs_singbox {
+        let _ = self.sync_singbox_runtime(app).await;
+      }
+
+      crate::chromium_bridge::kill_login_process_for_uuid(&uuid);
+
+      let proxy_for_spawn = effective_proxy.clone();
+      let tz_for_spawn = effective_tz.clone();
+      let profile_for_spawn = profile_dir.clone();
+      let spawned = tokio::task::spawn_blocking(move || {
+        crate::chromium_bridge::spawn_isolated_chromium(
+          &profile_for_spawn,
+          "https://muse.ai/",
+          proxy_for_spawn.as_ref(),
+          tz_for_spawn.as_deref(),
+          true,
+        )
+      })
+      .await
+      .map_err(|e| format!("Gagal meluncurkan Chrome/Brave: {e}"))??;
+
+      let browser_name = spawned.browser_name.clone();
+      let cdp_port = spawned.cdp_port;
+      let pid = spawned.child.id();
+      crate::chromium_bridge::register_login_pid(&uuid, pid);
+
+      let tz_label = spawned
+        .used_timezone
+        .as_deref()
+        .unwrap_or("Ikut Sistem");
+      let proxy_label = if spawned.used_proxy {
+        "Proxy/VPN Aktif"
+      } else {
+        "Langsung"
+      };
+
+      let snap = {
+        let mut locked = self.inner.lock().await;
+        locked.muse_browser_waiting_uuid = Some(uuid.clone());
+        locked.notice = Some(format!(
+          "Jendela login {browser_name} terbuka untuk {acc_alias} ({proxy_label} • Timezone: {tz_label}). Silakan login — Cookie otomatis diambil setelah berhasil masuk."
+        ));
+        Self::snapshot_from_locked(&locked)
+      };
+      self.emit_snapshot(app, &snap);
+
+      let mgr = Arc::clone(self);
+      let app_bg = app.clone();
+      let uuid_bg = uuid.clone();
+      let mut child = spawned.child;
+      let proxy_bg = effective_proxy.clone();
+      let tz_bg = effective_tz.clone();
+      let browser_bg = browser_name.clone();
+
+      tauri::async_runtime::spawn(async move {
+        let mut tz_applied = false;
+        let mut last_cookie_hash = String::new();
+        for tick in 0..150u32 {
+          tokio::time::sleep(std::time::Duration::from_millis(if tick == 0 { 1400 } else { 2000 })).await;
+
+          // Check if cancelled by user
+          let still_waiting = {
+            let locked = mgr.inner.lock().await;
+            locked.muse_browser_waiting_uuid.as_deref() == Some(uuid_bg.as_str())
+          };
+          if !still_waiting {
+            let _ = child.kill();
+            break;
+          }
+
+          // Check if user closed the Chrome/Brave login window
+          if let Ok(Some(_)) = child.try_wait() {
+            break;
+          }
+
+          // Ensure CDP timezone override is applied once page is up
+          if !tz_applied {
+            if let Some(ref tz) = tz_bg {
+              crate::chromium_bridge::apply_cdp_timezone_override(cdp_port, tz).await;
+              tz_applied = true;
+            }
+          } else if tick == 3 {
+            if let Some(ref tz) = tz_bg {
+              crate::chromium_bridge::apply_cdp_timezone_override(cdp_port, tz).await;
+            }
+          }
+
+          // Poll cookies via CDP
+          let Ok(raw_cookies) = crate::chromium_bridge::fetch_cdp_cookies(cdp_port).await else {
+            continue;
+          };
+          let (cookie_header, cookies_json, count) =
+            crate::chromium_bridge::filter_and_format_domain_cookies(
+              &raw_cookies,
+              &["muse.ai", "metaaivm.com", "meta.ai"],
+            );
+          if count == 0 || cookie_header == last_cookie_hash {
+            continue;
+          }
+          last_cookie_hash = cookie_header.clone();
+
+          if let crate::protocol_client::ProtocolOutcome::Ok(true) =
+            crate::protocol_muse::auth_check(proxy_bg.as_ref(), &cookie_header).await
+          {
+            let import_res = mgr
+              .import_account_cookies(&app_bg, "muse", &uuid_bg, &cookies_json)
+              .await;
+            let _ = child.kill();
+            crate::chromium_bridge::unregister_login_pid(&uuid_bg);
+            let final_snap = {
+              let mut locked = mgr.inner.lock().await;
+              if locked.muse_browser_waiting_uuid.as_deref() == Some(uuid_bg.as_str()) {
+                locked.muse_browser_waiting_uuid = None;
+              }
+              if import_res.is_ok() {
+                locked.notice = Some(format!(
+                  "Login Muse berhasil lewat {browser_bg}! Cookie otomatis tersimpan dan langsung siap Chat Native ⚡."
+                ));
+              }
+              Self::snapshot_from_locked(&locked)
+            };
+            mgr.emit_snapshot(&app_bg, &final_snap);
+            return;
+          }
+        }
+
+        crate::chromium_bridge::unregister_login_pid(&uuid_bg);
+        let cleanup_snap = {
+          let mut locked = mgr.inner.lock().await;
+          if locked.muse_browser_waiting_uuid.as_deref() == Some(uuid_bg.as_str()) {
+            locked.muse_browser_waiting_uuid = None;
+            Some(Self::snapshot_from_locked(&locked))
+          } else {
+            None
+          }
+        };
+        if let Some(s) = cleanup_snap {
+          mgr.emit_snapshot(&app_bg, &s);
+        }
+      });
+
+      Ok(snap)
+    }
+  }
+
+  pub async fn cancel_muse_chromium_login(
+    &self,
+    app: &AppHandle,
+    raw_uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "UUID akun tidak valid".to_string())?;
+    #[cfg(desktop)]
+    crate::chromium_bridge::kill_login_process_for_uuid(&uuid);
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      if locked.muse_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+        locked.muse_browser_waiting_uuid = None;
+      }
+      locked.notice = None;
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  pub async fn open_account_in_chromium(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    #[cfg(not(desktop))]
+    {
+      let _ = (app, raw_provider, raw_uuid);
+      return Err("Mode Chrome/Brave terisolasi hanya tersedia di desktop".to_string());
+    }
+    #[cfg(desktop)]
+    {
+      let provider_id =
+        ProviderId::parse(raw_provider).ok_or_else(|| "Provider tidak valid".to_string())?;
+      let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "UUID akun tidak valid".to_string())?;
+
+      let (
+        acc_alias,
+        auth_state,
+        entry_url,
+        allowed_hosts,
+        profile_dir,
+        effective_proxy,
+        effective_tz,
+        needs_singbox,
+      ) = {
+        let locked = self.inner.lock().await;
+        let spec = resolve_provider(&provider_id)
+          .ok_or_else(|| "Konfigurasi platform tidak ditemukan".to_string())?;
+        let acc = locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id == provider_id && a.uuid == uuid)
+          .ok_or_else(|| "Akun tidak ditemukan".to_string())?
+          .clone();
+        let effective_proxy = Self::resolve_account_effective_proxy(&locked.store, &acc)?;
+        let effective_tz = acc.timezone.clone().or_else(|| {
+          acc.proxy_pool_id.as_deref().and_then(|pid| {
+            locked
+              .store
+              .proxy_pools
+              .iter()
+              .find(|p| p.id == pid)
+              .and_then(|p| p.timezone.clone())
+          })
+        });
+        let needs_singbox = acc.proxy_pool_id.is_some() || acc.proxy_via_relay;
+        let profile_dir = locked.app_data_dir.join("profiles").join(&uuid);
+        let mut hosts: Vec<String> = spec.allowed_hosts.clone();
+        if let Ok(u) = Url::parse(&spec.info.entry_url) {
+          if let Some(h) = u.host_str() {
+            if !hosts.iter().any(|x| x.eq_ignore_ascii_case(h)) {
+              hosts.push(h.to_string());
+            }
+          }
+        }
+        (
+          acc.alias,
+          acc.auth_state,
+          spec.info.entry_url.clone(),
+          hosts,
+          profile_dir,
+          effective_proxy,
+          effective_tz,
+          needs_singbox,
+        )
+      };
+
+      // For unauthenticated Muse accounts, use the dedicated auto-capture & auto-close login flow
+      if provider_id.is_muse() && auth_state != AuthState::Authenticated {
+        return self.start_muse_chromium_login(app, &uuid).await;
+      }
+
+      if needs_singbox {
+        let _ = self.sync_singbox_runtime(app).await;
+      }
+
+      let proxy_for_spawn = effective_proxy.clone();
+      let tz_for_spawn = effective_tz.clone();
+      let profile_for_spawn = profile_dir.clone();
+      let url_for_spawn = entry_url.clone();
+      let spawned = tokio::task::spawn_blocking(move || {
+        crate::chromium_bridge::spawn_isolated_chromium(
+          &profile_for_spawn,
+          &url_for_spawn,
+          proxy_for_spawn.as_ref(),
+          tz_for_spawn.as_deref(),
+          false,
+        )
+      })
+      .await
+      .map_err(|e| format!("Gagal meluncurkan Chrome/Brave: {e}"))??;
+
+      let browser_name = spawned.browser_name.clone();
+      let cdp_port = spawned.cdp_port;
+      let tz_label = spawned
+        .used_timezone
+        .as_deref()
+        .unwrap_or("Ikut Sistem");
+      let proxy_label = if spawned.used_proxy {
+        "Proxy/VPN Aktif"
+      } else {
+        "Langsung"
+      };
+
+      let snap = {
+        let mut locked = self.inner.lock().await;
+        locked.notice = Some(format!(
+          "Dibuka di {browser_name} terisolasi untuk {acc_alias} ({proxy_label} • Timezone: {tz_label}). Profil & cookie terpisah per akun."
+        ));
+        Self::snapshot_from_locked(&locked)
+      };
+      self.emit_snapshot(app, &snap);
+
+      // Background task: enforce CDP timezone override & silently sync cookies back to Muse Talk
+      let mgr = Arc::clone(self);
+      let app_bg = app.clone();
+      let pid_bg = provider_id.clone();
+      let uuid_bg = uuid.clone();
+      let tz_bg = effective_tz.clone();
+      let entry_url_bg = entry_url.clone();
+      let proxy_bg = effective_proxy.clone();
+      let profile_bg = profile_dir.clone();
+      let mut child = spawned.child;
+
+      tauri::async_runtime::spawn(async move {
+        // Apply CDP timezone override shortly after launch
+        if let Some(ref tz) = tz_bg {
+          for delay_ms in [1500u64, 3000u64] {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            if let Ok(Some(_)) = child.try_wait() {
+              return;
+            }
+            crate::chromium_bridge::apply_cdp_timezone_override(cdp_port, tz).await;
+          }
+        }
+
+        // Gently sync cookies from the isolated Chromium profile back to Muse Talk store while open
+        let domain_refs: Vec<&str> = allowed_hosts.iter().map(String::as_str).collect();
+        let mut last_synced_header = String::new();
+        for _ in 0..36u32 {
+          tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+          if let Ok(Some(_)) = child.try_wait() {
+            break;
+          }
+          let Ok(raw_cookies) = crate::chromium_bridge::fetch_cdp_cookies(cdp_port).await else {
+            continue;
+          };
+          let (header, json_str, count) =
+            crate::chromium_bridge::filter_and_format_domain_cookies(&raw_cookies, &domain_refs);
+          if count < 2 || header == last_synced_header {
+            continue;
+          }
+          last_synced_header = header.clone();
+
+          if pid_bg.is_hark() || pid_bg.is_cue() {
+            let _ = mgr
+              .import_account_cookies(&app_bg, pid_bg.as_str(), &uuid_bg, &json_str)
+              .await;
+            continue;
+          }
+
+          if let Ok(url_parsed) = Url::parse(&entry_url_bg) {
+            let default_host = url_parsed.host_str().unwrap_or("");
+            if let Ok(specs) = platform::parse_imported_cookies(
+              &json_str,
+              default_host,
+              &allowed_hosts,
+              (now_ms() / 1000) as i64,
+            ) {
+              if !specs.is_empty() {
+                let key = AccountKey {
+                  provider_id: pid_bg.clone(),
+                  uuid: uuid_bg.clone(),
+                };
+                let proxy_str = proxy_bg
+                  .as_ref()
+                  .map(|u| u.to_string())
+                  .unwrap_or_default();
+                let _ = mgr
+                  .write_imported_cookies_to_store(
+                    &app_bg,
+                    &key,
+                    &url_parsed,
+                    &proxy_str,
+                    &profile_bg,
+                    &specs,
+                  )
+                  .await;
+                if count >= 3 {
+                  let updated = {
+                    let mut locked = mgr.inner.lock().await;
+                    if let Some(acc) = locked
+                      .store
+                      .accounts
+                      .iter_mut()
+                      .find(|a| a.provider_id == pid_bg && a.uuid == uuid_bg)
+                    {
+                      if acc.auth_state != AuthState::Authenticated {
+                        acc.auth_state = AuthState::Authenticated;
+                        acc.auth_updated_at_ms = now_ms();
+                        let _ = save_store_atomic(&locked.store_path, &locked.store);
+                        Some(Self::snapshot_from_locked(&locked))
+                      } else {
+                        None
+                      }
+                    } else {
+                      None
+                    }
+                  };
+                  if let Some(s) = updated {
+                    mgr.emit_snapshot(&app_bg, &s);
+                  }
+                }
+              }
+            }
+          }
+        }
+      });
+
+      Ok(snap)
+    }
   }
 
   #[cfg(desktop)]
@@ -11322,6 +11779,24 @@ impl SessionManager {
         && (acc.provider_id.is_cue()
           || ((acc.provider_id.is_hark() || acc.provider_id.is_muse())
             && acc.lightweight_chat)))
+  }
+
+  fn is_chromium_browser_default(settings: &AppSettings) -> bool {
+    #[cfg(desktop)]
+    {
+      settings
+        .use_chromium_browser
+        .unwrap_or_else(Self::is_legacy_macos_webkit)
+    }
+    #[cfg(not(desktop))]
+    {
+      let _ = settings;
+      false
+    }
+  }
+
+  fn uses_chromium_workspace_stage(settings: &AppSettings, acc: &AccountRecord) -> bool {
+    Self::is_chromium_browser_default(settings) && !Self::uses_native_direct_stage(acc)
   }
 
   async fn read_protocol_cookie_header_for_key(
@@ -13936,11 +14411,17 @@ impl SessionManager {
           drop(locked);
           return self.refresh_lightweight_account_status(app, key, true).await;
         }
+        if Self::uses_chromium_workspace_stage(&locked.store.settings, &acc) {
+          return Ok(Self::snapshot_from_locked(&locked));
+        }
         if locked.cue_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
           locked.cue_browser_waiting_uuid = None;
         }
         if locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
           locked.hark_browser_waiting_uuid = None;
+        }
+        if locked.muse_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+          locked.muse_browser_waiting_uuid = None;
         }
         let was_active = locked
           .active_slot
@@ -14012,6 +14493,10 @@ impl SessionManager {
     if provider_id.is_dot() {
       self.cancel_pending_dot_oauth_for_uuid(&uuid);
     }
+    #[cfg(desktop)]
+    if provider_id.is_muse() {
+      crate::chromium_bridge::kill_login_process_for_uuid(&uuid);
+    }
 
     let (was_active, closed_desktop_view, dot_profile_dir) = {
       let mut locked = self.inner.lock().await;
@@ -14048,6 +14533,9 @@ impl SessionManager {
       }
       if locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
         locked.hark_browser_waiting_uuid = None;
+      }
+      if locked.muse_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+        locked.muse_browser_waiting_uuid = None;
       }
       if locked.dot_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
         locked.dot_browser_waiting_uuid = None;
@@ -14117,6 +14605,7 @@ impl SessionManager {
     isolate_same_proxy_keep_alive: Option<bool>,
     silent_sync_interval_mins: Option<u16>,
     enable_protocol_transport: Option<bool>,
+    use_chromium_browser: Option<bool>,
     ui_zoom_percent: Option<u16>,
     reply_notification_enabled: Option<bool>,
     reply_sound_enabled: Option<bool>,
@@ -14187,6 +14676,11 @@ impl SessionManager {
         .map(|v| v.min(120))
         .unwrap_or(previous.silent_sync_interval_mins);
       let next_protocol = enable_protocol_transport.unwrap_or(previous.enable_protocol_transport);
+      let next_use_chromium = match use_chromium_browser {
+        Some(v) => Some(v),
+        None => previous.use_chromium_browser,
+      };
+      let chromium_mode_changed = next_use_chromium != previous.use_chromium_browser;
       let next_ui_zoom = ui_zoom_percent
         .map(normalize_ui_zoom_percent)
         .unwrap_or_else(|| normalize_ui_zoom_percent(previous.ui_zoom_percent));
@@ -14221,6 +14715,7 @@ impl SessionManager {
       locked.store.settings.isolate_same_proxy_keep_alive = next_isolate;
       locked.store.settings.silent_sync_interval_mins = next_interval;
       locked.store.settings.enable_protocol_transport = next_protocol;
+      locked.store.settings.use_chromium_browser = next_use_chromium;
       locked.store.settings.ui_zoom_percent = next_ui_zoom;
       locked.store.settings.reply_notification_enabled = next_reply_notif;
       locked.store.settings.reply_sound_enabled = next_reply_sound;
@@ -14234,6 +14729,20 @@ impl SessionManager {
         return Err(err);
       }
       self.mark_store_dirty();
+      #[cfg(desktop)]
+      if chromium_mode_changed {
+        if Self::is_chromium_browser_default(&locked.store.settings) {
+          let keys: Vec<AccountKey> = locked.warm_pool.keys().cloned().collect();
+          for k in keys {
+            if let Some(entry) = locked.warm_pool.remove(&k) {
+              Self::close_warm_entry(app, entry);
+            }
+          }
+        }
+        Self::apply_desktop_layout_locked(app, &locked);
+      }
+      #[cfg(not(desktop))]
+      let _ = chromium_mode_changed;
       #[cfg(desktop)]
       if next_isolate {
         if let Some(active_key) = locked.active_slot.as_ref().map(|s| s.account_key.clone()) {
@@ -16800,10 +17309,13 @@ impl SessionManager {
           locked.selected_provider_id = key.provider_id.clone();
           locked.cue_browser_waiting_uuid = None;
           locked.hark_browser_waiting_uuid = None;
+          locked.muse_browser_waiting_uuid = None;
           locked.notice = None;
           locked.prewarm_failed.remove(&key);
           self.hide_foreground_slot(app, next_seq, &mut locked).await;
-          if Self::uses_native_direct_stage(&acc) {
+          let uses_native = Self::uses_native_direct_stage(&acc);
+          let uses_chromium = Self::uses_chromium_workspace_stage(&locked.store.settings, &acc);
+          if uses_native || uses_chromium {
             if let Some(entry) = locked.warm_pool.remove(&key) {
               Self::close_warm_entry(app, entry);
             }
@@ -16821,14 +17333,15 @@ impl SessionManager {
             Self::apply_desktop_layout_locked(app, &locked);
             let snap = Self::snapshot_from_locked(&locked);
             drop(locked);
-            if key.provider_id.is_cue() {
+            if uses_native && key.provider_id.is_cue() {
               let mgr_bg = Arc::clone(self);
               let app_bg = app.clone();
               let uuid_bg = key.uuid.clone();
               tauri::async_runtime::spawn(async move {
                 let _ = mgr_bg.refresh_cue_account_status(&app_bg, &uuid_bg).await;
               });
-            } else if (key.provider_id.is_xiaodou() || key.provider_id.is_dot())
+            } else if uses_native
+              && (key.provider_id.is_xiaodou() || key.provider_id.is_dot())
               && acc.auth_state == AuthState::Authenticated
             {
               let mgr_bg = Arc::clone(self);

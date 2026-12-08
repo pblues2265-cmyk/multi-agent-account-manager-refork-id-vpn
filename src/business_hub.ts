@@ -748,6 +748,11 @@ export function renderBusinessHubModal(state: ManagerSnapshot, overlayClass: str
     Boolean(state.settings.enableProtocolTransport !== false) &&
     Boolean(state.settings.isolateSameProxyKeepAlive) &&
     Number(state.settings.silentSyncIntervalMins ?? 15) === 0;
+  const isChromiumModeActive =
+    typeof state.settings.useChromiumBrowser === "boolean"
+      ? state.settings.useChromiumBrowser
+      : Boolean(state.legacyWebkit);
+  const detectedBrowserLabel = state.detectedChromiumBrowser || "Chrome / Brave";
 
   let bodyHtml = "";
 
@@ -763,6 +768,7 @@ export function renderBusinessHubModal(state: ManagerSnapshot, overlayClass: str
                 <th>Platform &amp; Nama Akun</th>
                 <th>Status &amp; Sisa Kuota</th>
                 <th>Peran di Hub Bisnis (Klik untuk Ubah)</th>
+                <th>Browser Terisolasi</th>
               </tr>
             </thead>
             <tbody>
@@ -784,7 +790,7 @@ export function renderBusinessHubModal(state: ManagerSnapshot, overlayClass: str
                         <span class="dash-status-pill ${acc.authState === "logged_out" ? "err" : "ok"}">
                           ${acc.authState === "logged_out" ? "Belum Login" : "Siap"}
                         </span>
-                        <span class="bh-muted-inline">${escapeHtml(acc.quotaText || (acc.lightweightChat ? "Protokol Ringan ⚡" : "WebView Terisolasi"))}</span>
+                        <span class="bh-muted-inline">${escapeHtml(acc.quotaText || (acc.lightweightChat ? "Protokol Ringan ⚡" : isChromiumModeActive ? "🌐 Chrome/Brave" : "WebView Terisolasi"))}</span>
                       </td>
                       <td>
                         <select class="bh-select-compact" data-bh-role-key="${escapeHtml(key)}">
@@ -793,6 +799,18 @@ export function renderBusinessHubModal(state: ManagerSnapshot, overlayClass: str
                           <option value="google_pro" ${role === "google_pro" ? "selected" : ""}>Google AI Pro (Vision Screenshot, Desain &amp; Drive 2TB)</option>
                           <option value="publisher" ${role === "publisher" ? "selected" : ""}>Kanal Posting / Toko (YT, FB/IG, TikTok, Shopee)</option>
                         </select>
+                      </td>
+                      <td>
+                        <button
+                          class="btn"
+                          data-bh-open-chromium-provider="${escapeHtml(acc.providerId)}"
+                          data-bh-open-chromium-uuid="${escapeHtml(acc.uuid)}"
+                          type="button"
+                          title="Buka akun ini di ${escapeHtml(detectedBrowserLabel)} terisolasi lengkap dengan Proxy &amp; Timezone akun"
+                          ${hubBusy ? "disabled" : ""}
+                        >
+                          🌐 Buka
+                        </button>
                       </td>
                     </tr>
                   `;
@@ -821,14 +839,19 @@ export function renderBusinessHubModal(state: ManagerSnapshot, overlayClass: str
         <div class="bh-panel">
           <div class="bh-panel-head">
             <div>
-              <div class="bh-panel-title">1. Optimasi Khusus MacBook Pro 2013 (macOS 11 Big Sur)</div>
-              <p class="bh-subtext">Mengaktifkan protokol ringan ⚡ untuk 10 akun Muse (tanpa tab browser berat) &amp; mematikan wake-up latar agar RAM 8GB/16GB tetap dingin.</p>
+              <div class="bh-panel-title">1. Optimasi MacBook Pro 2013 + Browser Chrome / Brave Terisolasi</div>
+              <p class="bh-subtext">Mengaktifkan protokol ringan ⚡ untuk Muse + mengganti WebView Safari 14 semua akun dengan <strong>${escapeHtml(detectedBrowserLabel)} Terisolasi</strong> (Proxy/VPN &amp; Timezone ikut per akun!).</p>
             </div>
-            <span class="dash-status-pill ${isLowRamActive ? "ok" : "warn"}">${isLowRamActive ? "Hemat RAM Aktif" : "Standar"}</span>
+            <span class="dash-status-pill ${isLowRamActive && isChromiumModeActive ? "ok" : "warn"}">${isChromiumModeActive ? "🌐 Chrome/Brave Aktif" : "WebView Bawaan"}</span>
           </div>
-          <button id="bh-enable-lowram-btn" class="btn primary" type="button" ${hubBusy ? "disabled" : ""}>
-            Aktifkan Mode Hemat RAM MacBook 2013 (1-Klik)
-          </button>
+          <div class="bh-btn-row">
+            <button id="bh-enable-lowram-btn" class="btn primary" type="button" ${hubBusy ? "disabled" : ""}>
+              Aktifkan Mode Hemat RAM + Chrome/Brave (1-Klik)
+            </button>
+            <button id="bh-toggle-chromium-btn" class="btn" type="button" ${hubBusy ? "disabled" : ""}>
+              ${isChromiumModeActive ? "Matikan Mode Chrome/Brave" : "🌐 Aktifkan Chrome/Brave Semua Akun"}
+            </button>
+          </div>
         </div>
 
         <div class="bh-panel">
@@ -839,7 +862,7 @@ export function renderBusinessHubModal(state: ManagerSnapshot, overlayClass: str
             </div>
           </div>
           <button id="bh-install-presets-btn" class="btn primary" type="button" ${hubBusy ? "disabled" : ""}>
-            + Pasang Semua Kanal WebView Gratis (Tanpa API Berbayar)
+            + Pasang Semua Kanal Web Gratis (Tanpa API Berbayar)
           </button>
         </div>
       </div>
@@ -1341,6 +1364,7 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
         isolateSameProxyKeepAlive: true,
         silentSyncIntervalMins: 0,
         enableProtocolTransport: true,
+        useChromiumBrowser: true,
         uiZoomPercent: snap0.settings.uiZoomPercent ?? 100,
         replyNotificationEnabled: snap0.settings.replyNotificationEnabled ?? true,
         replySoundEnabled: snap0.settings.replySoundEnabled ?? true,
@@ -1362,13 +1386,76 @@ export function bindBusinessHubEvents(bridge: BusinessHubBridge): void {
       }
       bridge.applySnapshot(snap);
       hubNotice =
-        "Mode Hemat RAM MacBook Pro 2013 aktif! Semua akun Muse kini memakai protokol ringan ⚡ (tanpa beban tab browser) dan polling latar dimatikan.";
+        "Mode Hemat RAM + Chrome/Brave Terisolasi aktif! Semua akun Muse memakai protokol ringan ⚡ & semua akun web memakai Chrome/Brave terisolasi (Proxy & Timezone ikut per akun).";
     } catch (err) {
       hubNotice = "Gagal menyimpan pengaturan hemat RAM: " + String(err);
     } finally {
       hubBusy = false;
       bridge.rerender();
     }
+  });
+
+  document.querySelector<HTMLButtonElement>("#bh-toggle-chromium-btn")?.addEventListener("click", async () => {
+    const snap0 = bridge.getSnapshot();
+    if (!snap0 || hubBusy) return;
+    const current =
+      typeof snap0.settings.useChromiumBrowser === "boolean"
+        ? snap0.settings.useChromiumBrowser
+        : Boolean(snap0.legacyWebkit);
+    const nextVal = !current;
+    hubBusy = true;
+    bridge.rerender();
+    try {
+      const snap = await invoke<ManagerSnapshot>("update_app_settings", {
+        minimizeToTray: snap0.settings.minimizeToTray,
+        globalShortcut: snap0.settings.globalShortcut,
+        autoApprove: snap0.settings.autoApprove,
+        isolateSameProxyKeepAlive: snap0.settings.isolateSameProxyKeepAlive,
+        silentSyncIntervalMins: snap0.settings.silentSyncIntervalMins,
+        enableProtocolTransport: snap0.settings.enableProtocolTransport ?? true,
+        useChromiumBrowser: nextVal,
+        uiZoomPercent: snap0.settings.uiZoomPercent ?? 100,
+        replyNotificationEnabled: snap0.settings.replyNotificationEnabled ?? true,
+        replySoundEnabled: snap0.settings.replySoundEnabled ?? true,
+        replySoundPreset: snap0.settings.replySoundPreset ?? "glass",
+        replySoundVolume: snap0.settings.replySoundVolume ?? 85,
+        replySoundCustomName: snap0.settings.replySoundCustomName ?? null,
+        replySoundCustomDataUrl: snap0.settings.replySoundCustomDataUrl ?? null,
+        notifyOnlyWhenBackground: snap0.settings.notifyOnlyWhenBackground ?? true,
+      });
+      bridge.applySnapshot(snap);
+      hubNotice = nextVal
+        ? "Mode Chrome/Brave Terisolasi AKTIF untuk semua akun (Proxy & Timezone ikut per akun)."
+        : "Mode Chrome/Brave Terisolasi dimatikan (kembali ke WebView bawaan).";
+    } catch (err) {
+      hubNotice = "Gagal mengubah mode browser: " + String(err);
+    } finally {
+      hubBusy = false;
+      bridge.rerender();
+    }
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-bh-open-chromium-provider][data-bh-open-chromium-uuid]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const pid = btn.dataset.bhOpenChromiumProvider;
+      const uid = btn.dataset.bhOpenChromiumUuid;
+      if (!pid || !uid || hubBusy) return;
+      hubBusy = true;
+      bridge.rerender();
+      try {
+        const snap = await invoke<ManagerSnapshot>("open_account_in_chromium", {
+          providerId: pid,
+          uuid: uid,
+        });
+        bridge.applySnapshot(snap);
+        hubNotice = snap.notice || "Akun dibuka di Chrome / Brave terisolasi (Proxy & Timezone ikut).";
+      } catch (err) {
+        hubNotice = "Gagal membuka Chrome/Brave terisolasi: " + String(err);
+      } finally {
+        hubBusy = false;
+        bridge.rerender();
+      }
+    });
   });
 
   document.querySelector<HTMLButtonElement>("#bh-install-presets-btn")?.addEventListener("click", async () => {

@@ -91,6 +91,7 @@ export interface AppSettings {
   isolateSameProxyKeepAlive: boolean;
   silentSyncIntervalMins: number;
   enableProtocolTransport?: boolean;
+  useChromiumBrowser?: boolean | null;
   uiZoomPercent?: number;
   replyNotificationEnabled?: boolean;
   replySoundEnabled?: boolean;
@@ -372,6 +373,7 @@ export interface ManagerSnapshot {
   accountErrors?: AccountPageError[];
   cueBrowserWaitingUuid?: string | null;
   harkBrowserWaitingUuid?: string | null;
+  museBrowserWaitingUuid?: string | null;
   dotBrowserWaitingUuid?: string | null;
   dotOauthAuthorizeUrl?: string | null;
   officialRelayUrl?: string | null;
@@ -379,6 +381,7 @@ export interface ManagerSnapshot {
   customProviders?: CustomProviderRecord[];
   promptTemplates?: PromptTemplate[];
   legacyWebkit?: boolean;
+  detectedChromiumBrowser?: string | null;
 }
 
 export interface UpdateCheckResult {

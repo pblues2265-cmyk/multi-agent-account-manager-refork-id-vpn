@@ -194,6 +194,8 @@ pub struct AppSettings {
   pub silent_sync_interval_mins: u16,
   #[serde(default = "default_true")]
   pub enable_protocol_transport: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub use_chromium_browser: Option<bool>,
   #[serde(default = "default_true")]
   pub reply_notification_enabled: bool,
   #[serde(default = "default_true")]
@@ -224,6 +226,7 @@ impl Default for AppSettings {
       isolate_same_proxy_keep_alive: false,
       silent_sync_interval_mins: default_silent_sync_interval_mins(),
       enable_protocol_transport: true,
+      use_chromium_browser: None,
       reply_notification_enabled: true,
       reply_sound_enabled: true,
       reply_sound_preset: default_reply_sound_preset(),
@@ -1130,6 +1133,13 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       .and_then(|v| v.as_bool())
     {
       settings.enable_protocol_transport = proto;
+    }
+    if let Some(use_chr) = settings_obj
+      .get("useChromiumBrowser")
+      .or_else(|| settings_obj.get("use_chromium_browser"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.use_chromium_browser = Some(use_chr);
     }
     if let Some(notif) = settings_obj
       .get("replyNotificationEnabled")

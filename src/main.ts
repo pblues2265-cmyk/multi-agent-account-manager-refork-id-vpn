@@ -279,6 +279,7 @@ type ModalMode =
       isolateSameProxyKeepAlive: boolean;
       silentSyncIntervalMins: number;
       enableProtocolTransport: boolean;
+      useChromiumBrowser: boolean;
       uiZoomPercent: number;
       replyNotificationEnabled: boolean;
       replySoundEnabled: boolean;
@@ -2429,12 +2430,17 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     const active = viewMode === "provider" && isSameKey(state.activeAccount, acc);
     const switching = isSameKey(effectiveSwitchingKey(state), acc);
     const lightweight = usesNativeDirectStage(acc);
+    const chromiumStage = usesChromiumWorkspaceStage(state, acc);
     const presence = resolveAccountPresence(state, acc);
     const sidebarQuota = buildSidebarQuotaSummary(acc, presence, quotaState);
     const id = `acc:${acc.providerId}:${acc.uuid}`;
     const pinned = desktopPinnedIds.has(id);
     const isAlertSub = presence.state === "offline" || presence.state === "limited";
-    let preview = lightweight ? t("⚡ 轻量原生对话") : t("网页隔离会话");
+    let preview = lightweight
+      ? t("⚡ 轻量原生对话")
+      : chromiumStage
+        ? "🌐 Chrome/Brave Terisolasi"
+        : t("网页隔离会话");
     if (presence.state === "offline") {
       preview = pageError ? tBackend(pageError) : t("登录态失效，请重登");
     } else if (presence.state === "limited" && !lastDirect) {
@@ -2446,7 +2452,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     } else if (!sidebarQuota && acc.quotaText) {
       preview = tBackend(acc.quotaText);
     } else if (sidebarQuota) {
-      preview = lightweight ? t("点击开始对话") : t("点击打开会话");
+      preview = lightweight ? t("点击开始对话") : chromiumStage ? "Klik untuk buka Chrome/Brave" : t("点击打开会话");
     }
     const timeMs = lastDirect?.createdAtMs ?? acc.createdAtMs;
     const timeText = lastDirect ? formatShortTime(lastDirect.createdAtMs) : "";
@@ -2471,12 +2477,13 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           <div class="wx-chat-body">
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
-              <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
+              <span class="wx-brand-tag ${lightweight ? "proto" : chromiumStage ? "chromium" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${lightweight ? t(" ⚡协议") : chromiumStage ? " 🌐Chrome" : t(" · 网页")}</span>
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
               <span class="wx-chat-preview ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(preview)}</span>
               <span class="wx-chat-sub-ops">
+                <button class="wx-pin-btn wx-chromium-mini-btn" data-open-chromium-provider="${escapeHtml(acc.providerId)}" data-open-chromium-uuid="${escapeHtml(acc.uuid)}" title="Buka di Chrome / Brave Terisolasi (Proxy &amp; Timezone Ikut)" type="button">🌐</button>
                 <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? t("取消置顶") : t("置顶会话")}" type="button">${pinned ? t("已置顶") : t("置顶")}</button>
                 <button class="wx-chat-del-btn ${presence.state === "offline" ? "always-show" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("移除该账号")}" type="button">${ICON_TRASH}</button>
               </span>
@@ -2681,7 +2688,11 @@ function renderDesktopContactsTab(
                             const subParts = [
                               statusSub,
                               poolRouteText,
-                              usesNativeDirectStage(acc) ? t("⚡协议") : t("网页"),
+                              usesNativeDirectStage(acc)
+                                ? t("⚡协议")
+                                : usesChromiumWorkspaceStage(state, acc)
+                                  ? "🌐Chrome"
+                                  : t("网页"),
                             ].filter(Boolean);
                             return `
                               <div class="wx-contact-row account-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" ${isSelectedProv && canReorder ? `draggable="true"` : ""}>
@@ -2700,6 +2711,7 @@ function renderDesktopContactsTab(
                                   ${renderSidebarQuotaStrip(acc, sidebarQuota)}
                                 </div>
                                 <div class="wx-row-ops row-ops">
+                                  <button class="wx-row-op-btn" data-open-chromium-provider="${escapeHtml(acc.providerId)}" data-open-chromium-uuid="${escapeHtml(acc.uuid)}" title="Buka di Chrome / Brave Terisolasi (Proxy &amp; Timezone Ikut)" type="button">🌐</button>
                                   <button class="wx-row-op-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("编辑")}" type="button">${ICON_EDIT}</button>
                                   <button class="wx-row-op-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("移除")}" type="button">${ICON_TRASH}</button>
                                 </div>
@@ -3220,7 +3232,7 @@ function renderDesktopDetailDrawer(
             <span class="wx-drawer-name" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
             <span class="wx-brand-tag">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
           </div>
-          <div class="wx-drawer-kv"><span>${tHtml("运行模式")}</span><strong>${acc.providerId === "cue" || acc.providerId === "xiaodou" || acc.providerId === "dot" ? t("⚡ 纯原生协议") : lightweight ? t("⚡ 轻量原生协议") : t("网页隔离模式")}</strong></div>
+          <div class="wx-drawer-kv"><span>${tHtml("运行模式")}</span><strong>${acc.providerId === "cue" || acc.providerId === "xiaodou" || acc.providerId === "dot" ? t("⚡ 纯原生协议") : lightweight ? t("⚡ 轻量原生协议") : usesChromiumWorkspaceStage(state, acc) ? "🌐 Chrome/Brave Terisolasi" : t("网页隔离模式")}</strong></div>
           <div class="wx-drawer-kv"><span>${tHtml("账号状态")}</span><strong class="${presence.state === "offline" || presence.state === "limited" ? "text-warn" : ""}" title="${escapeHtml(`${presence.label}${presence.resetText ? ` (${presence.resetText})` : ""}`)}">${escapeHtml(presence.label)}${presence.resetText ? ` (${escapeHtml(presence.resetText)})` : ""}</strong></div>
           ${cookieExp ? `<div class="wx-drawer-kv"><span>Cookie</span><strong class="${cookieExp.tone === "critical" || cookieExp.tone === "expired" ? "text-warn" : ""}" title="${escapeHtml(cookieExp.tooltip)}">${escapeHtml(cookieExp.shortText)}</strong></div>` : ""}
         </div>
@@ -3243,6 +3255,7 @@ function renderDesktopDetailDrawer(
 
         <div class="wx-drawer-section-title">${tHtml("快捷操作")}</div>
         <div class="wx-drawer-actions">
+          <button class="wx-drawer-btn primary-accent" data-open-chromium-provider="${escapeHtml(acc.providerId)}" data-open-chromium-uuid="${escapeHtml(acc.uuid)}" type="button">🌐 Buka di Chrome / Brave (Proxy &amp; Timezone Ikut)</button>
           <button class="wx-drawer-btn" data-desktop-pin-id="${escapeHtml(pinId)}" type="button">${desktopPinnedIds.has(pinId) ? t("取消置顶") : t("置顶该账号")}</button>
           <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("编辑名称 / 代理 / Cookie")}</button>
           ${
@@ -3310,6 +3323,7 @@ function renderDesktopStageArea(
     !isGroupsView &&
     Boolean(activeAcc) &&
     !usesNativeDirectStage(activeAcc) &&
+    !usesChromiumWorkspaceStage(state, activeAcc) &&
     !effectiveSwitchingKey(state) &&
     state.conflicts.length === 0;
   const winControls = renderWindowsCaptionControls(state.platform);
@@ -3356,6 +3370,7 @@ function renderDesktopStageArea(
             ${routeLabel ? `<span class="wx-stage-route-pill">${escapeHtml(routeLabel)}</span>` : ""}
           </div>
           <div class="wx-stage-actions">
+            <button class="wx-hdr-btn" data-open-chromium-provider="${escapeHtml(activeAcc.providerId)}" data-open-chromium-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="Buka di Chrome / Brave Terisolasi (Proxy &amp; Timezone Ikut)">🌐 Chrome/Brave</button>
             ${
               presence.state === "offline"
                 ? `<button class="wx-hdr-btn icon-only danger" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-remove-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("移除该账号")}">${ICON_TRASH}</button>`
@@ -5008,6 +5023,17 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <span class="setting-label">${tHtml("启用协议直连加速（Hark / Muse / Cue / 小豆，失败自动回退 WebView）")}</span>
             <input id="modal-protocol-transport-checkbox" class="setting-checkbox" type="checkbox" ${modal.enableProtocolTransport ? "checked" : ""} ${saving ? "disabled" : ""} />
           </label>
+          ${!isMobile ? `
+          <label class="setting-row" for="modal-use-chromium-checkbox">
+            <span class="setting-label">🌐 Buka Semua Akun Web via Chrome / Brave Terisolasi (Proxy &amp; Timezone Ikut)</span>
+            <input id="modal-use-chromium-checkbox" class="setting-checkbox" type="checkbox" ${modal.useChromiumBrowser ? "checked" : ""} ${saving ? "disabled" : ""} />
+          </label>
+          <div class="modal-hint">${
+            state.detectedChromiumBrowser
+              ? `Browser terdeteksi: <strong>${escapeHtml(state.detectedChromiumBrowser)}</strong>. Semua akun non-protokol (Gemini, YouTube Studio, FB/IG, TikTok, Shopee, Lynk.id, BeatStars, Custom) akan memakai profil terisolasi sendiri lengkap dengan Proxy/VPN &amp; Timezone per akun — sangat direkomendasikan di macOS Big Sur!`
+              : "Belum terdeteksi Google Chrome / Brave Browser. Instal Chrome atau Brave agar semua akun web bisa memakai browser modern lengkap dengan Proxy &amp; Timezone terisolasi."
+          }</div>
+          ` : ""}
           <div class="setting-field">
             <div class="setting-field-head">
               <span class="modal-desc">${tHtml("消息提醒与提示音（协议直聊 / 群聊回复）")}</span>
@@ -5262,14 +5288,18 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${cookieInfo ? `<div class="cookie-detail-box ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.detailText)}</span></div>` : ""}
           <div class="cookie-import-section">
             ${
-              (modal.kind === "add" ? modal.providerId : currentAcc?.providerId) === "muse" && state.legacyWebkit
+              isChromiumBrowserDefault(state)
                 ? `<div class="muse-bigsur-tip-box">
-                    <div class="muse-bigsur-tip-title">Tips MacBook Pro 2013 (macOS Big Sur) — Login Muse Anti-Macet</div>
-                    <div class="muse-bigsur-tip-desc">Di Big Sur, tombol <strong>Continue</strong> di halaman login muse.ai bawaan WebView/Safari sering abu-abu (WebKit 14 terlalu tua). Login dulu di <strong>Chrome / Firefox</strong>, salin Cookie (Cookie-Editor JSON / Copy as cURL), lalu tempel di bawah agar langsung siap pakai:</div>
-                    <div class="muse-bigsur-tip-actions">
-                      <button id="modal-muse-open-chrome-btn" class="mini-btn primary-text" type="button" ${saving ? "disabled" : ""}>1. Buka muse.ai di Chrome</button>
-                      <button id="modal-paste-cookie-clip-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>2. Tempel Cookie dari Clipboard</button>
-                    </div>
+                    <div class="muse-bigsur-tip-title">🌐 Mode Chrome / Brave Terisolasi Aktif (${escapeHtml(state.detectedChromiumBrowser || "Chrome / Brave")})</div>
+                    <div class="muse-bigsur-tip-desc">Anda tidak perlu repot salin Cookie manual! Setelah akun dibuat, klik tombol <strong>🌐 Login / Buka di Chrome / Brave</strong> — Proxy/VPN &amp; Timezone akun di atas akan <strong>otomatis ikut</strong> dan sesi tersinkronkan otomatis ke aplikasi.</div>
+                    ${
+                      (modal.kind === "add" ? modal.providerId : currentAcc?.providerId) === "muse"
+                        ? `<div class="muse-bigsur-tip-actions">
+                            <button id="modal-muse-open-chrome-btn" class="mini-btn primary-text" type="button" ${saving ? "disabled" : ""}>Buka muse.ai Manual</button>
+                            <button id="modal-paste-cookie-clip-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>Tempel Cookie dari Clipboard</button>
+                          </div>`
+                        : ""
+                    }
                   </div>`
                 : ""
             }
@@ -7378,6 +7408,130 @@ function usesNativeDirectStage(acc: AccountRecord | undefined): boolean {
   );
 }
 
+function isChromiumBrowserDefault(state: ManagerSnapshot | null): boolean {
+  if (!state || isMobilePlatform(state.platform)) return false;
+  if (typeof state.settings.useChromiumBrowser === "boolean") {
+    return state.settings.useChromiumBrowser;
+  }
+  return Boolean(state.legacyWebkit);
+}
+
+function usesChromiumWorkspaceStage(
+  state: ManagerSnapshot | null,
+  acc: AccountRecord | undefined
+): boolean {
+  if (!acc || !state) return false;
+  return isChromiumBrowserDefault(state) && !usesNativeDirectStage(acc);
+}
+
+function renderChromiumWorkspaceStageCard(
+  state: ManagerSnapshot,
+  provider: ProviderInfo,
+  acc: AccountRecord
+): string {
+  const poolSummary = resolveAccountPoolSummary(state, acc);
+  const proxyLabel = poolSummary
+    ? poolSummary.pinnedNodeName
+      ? `Pool: ${poolSummary.poolName} · ${poolSummary.pinnedNodeName}`
+      : `Pool: ${poolSummary.poolName}`
+    : acc.proxyUrl
+      ? acc.proxyUrl
+      : acc.proxyViaRelay
+        ? "Relay Proxy Aktif"
+        : "Langsung (Tanpa Proxy)";
+  const tzLabel = acc.timezone || "Ikut Sistem";
+  const browserLabel = state.detectedChromiumBrowser || "Google Chrome / Brave";
+  const hasBrowser = Boolean(state.detectedChromiumBrowser);
+  const authLabel =
+    acc.authState === "authenticated"
+      ? "Sesi Siap / Tersinkron"
+      : acc.authState === "logged_out"
+        ? "Belum Login"
+        : "Siap Dibuka";
+  const authTone =
+    acc.authState === "authenticated" ? "ok" : acc.authState === "logged_out" ? "warn" : "";
+  const shortUuid = acc.uuid.slice(0, 8);
+  const isWaitingHark = acc.providerId === "hark" && state.harkBrowserWaitingUuid === acc.uuid;
+  const isWaitingCue = acc.providerId === "cue" && state.cueBrowserWaitingUuid === acc.uuid;
+
+  return `
+    <main class="right-placeholder">
+      <div class="stage-card cue-stage-card chromium-stage-card" data-chromium-provider="${escapeHtml(acc.providerId)}" data-chromium-uuid="${escapeHtml(acc.uuid)}">
+        <div class="stage-logo-tile">${renderProviderLogo(provider)}</div>
+        <div class="cue-stage-heading">
+          <div class="placeholder-title">${escapeHtml(localizeAccountAlias(acc.alias))}</div>
+          <span class="dash-status-pill ${authTone}">${escapeHtml(authLabel)}</span>
+        </div>
+        <div class="placeholder-desc">
+          Platform <strong>${escapeHtml(localizeProviderName(provider))}</strong> dijalankan melalui
+          <strong>${escapeHtml(browserLabel)} Terisolasi</strong> (menggantikan WebView Safari 14 bawaan)
+          agar semua tombol modern berfungsi normal &amp; hemat RAM.
+        </div>
+
+        <div class="chromium-env-grid">
+          <div class="chromium-env-pill">
+            <span class="chromium-env-k">Browser</span>
+            <strong class="chromium-env-v">${escapeHtml(hasBrowser ? browserLabel : "Belum Terdeteksi")}</strong>
+          </div>
+          <div class="chromium-env-pill">
+            <span class="chromium-env-k">Proxy / VPN</span>
+            <strong class="chromium-env-v" title="${escapeHtml(proxyLabel)}">${escapeHtml(proxyLabel)}</strong>
+          </div>
+          <div class="chromium-env-pill">
+            <span class="chromium-env-k">Timezone</span>
+            <strong class="chromium-env-v">${escapeHtml(tzLabel)}</strong>
+          </div>
+          <div class="chromium-env-pill">
+            <span class="chromium-env-k">Profil Terpisah</span>
+            <strong class="chromium-env-v">profiles/${escapeHtml(shortUuid)}/chromium</strong>
+          </div>
+        </div>
+
+        ${
+          !hasBrowser
+            ? `<div class="update-error-box" role="alert">Belum ditemukan Google Chrome atau Brave Browser di MacBook Anda. Instal Google Chrome atau Brave Browser di folder /Applications terlebih dahulu.</div>`
+            : ""
+        }
+        ${
+          isWaitingHark || isWaitingCue
+            ? `<div class="modal-hint">Menunggu login di browser... Cookie akan otomatis disinkronkan saat login selesai.</div>`
+            : ""
+        }
+        ${cueStageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
+
+        <div class="cue-stage-actions">
+          <button
+            class="btn primary"
+            data-open-chromium-provider="${escapeHtml(acc.providerId)}"
+            data-open-chromium-uuid="${escapeHtml(acc.uuid)}"
+            type="button"
+            ${cueStageBusy ? "disabled" : ""}
+          >
+            🌐 Buka di ${escapeHtml(browserLabel)} (Proxy &amp; Timezone Ikut)
+          </button>
+          <button
+            class="btn"
+            data-provider-id="${escapeHtml(acc.providerId)}"
+            data-rename-uuid="${escapeHtml(acc.uuid)}"
+            type="button"
+          >
+            ⚙ Atur Proxy / Timezone / Cookie
+          </button>
+        </div>
+
+        <div class="cue-stage-danger-row" style="gap: 14px;">
+          <button id="chromium-fallback-webview-btn" class="mini-link-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-uuid="${escapeHtml(acc.uuid)}" type="button">
+            Gunakan WebView Bawaan
+          </button>
+          <button class="mini-link-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button">
+            ${tHtml("移除该账号")}
+          </button>
+        </div>
+      </div>
+    </main>
+  `;
+}
+
 type DirectShellConfig = {
   providerId: ProviderId;
   uuid: string;
@@ -8229,6 +8383,49 @@ function renderNativeDirectStageCard(
   }
 
   if (acc.providerId === "muse") {
+    const isMuseWaiting = state.museBrowserWaitingUuid === acc.uuid;
+    const browserLabel = state.detectedChromiumBrowser || "Chrome / Brave";
+    const tzLabel = acc.timezone || "Ikut Sistem";
+    const proxySummary = effectiveProxy || "Langsung (Tanpa Proxy)";
+
+    if (isMuseWaiting) {
+      return `
+        <div class="${isModal ? "modal-card cue-stage-modal" : "stage-card cue-stage-card"}" data-muse-uuid="${escapeHtml(acc.uuid)}">
+          ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">${tHtml("Muse 原生协议账号")}</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="${tHtml("关闭")}">✕</button></div>` : ""}
+          <div class="cue-stage-spinner">
+            ${avatarHtml}
+          </div>
+          <div class="cue-stage-heading">
+            <div class="placeholder-title">Menunggu Login Muse di ${escapeHtml(browserLabel)}…</div>
+            ${authBadge}
+          </div>
+          <div class="placeholder-desc">
+            Silakan ketik email &amp; selesaikan login di jendela <strong>${escapeHtml(browserLabel)} Terisolasi</strong> yang baru terbuka.
+            Begitu login berhasil, Muse Talk otomatis menangkap sesi, menutup jendela login, dan langsung masuk ke Chat Native!
+          </div>
+          <div class="chromium-env-grid">
+            <div class="chromium-env-pill">
+              <span class="chromium-env-k">Proxy / VPN</span>
+              <strong class="chromium-env-v" title="${escapeHtml(proxySummary)}">${escapeHtml(proxySummary)}</strong>
+            </div>
+            <div class="chromium-env-pill">
+              <span class="chromium-env-k">Timezone</span>
+              <strong class="chromium-env-v">${escapeHtml(tzLabel)}</strong>
+            </div>
+          </div>
+          <div class="progress-track"><div class="progress-bar"></div></div>
+          ${cueStageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
+          <div class="cue-stage-actions">
+            <button id="muse-chromium-cancel-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>✕ Batal Menunggu</button>
+            <button id="muse-chromium-login-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>🌐 Buka Ulang ${escapeHtml(browserLabel)}</button>
+          </div>
+          <div class="cue-stage-danger-row">
+            <button class="mini-link-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("移除该账号")}</button>
+          </div>
+        </div>
+      `;
+    }
+
     return `
       <div class="${isModal ? "modal-card cue-stage-modal" : "stage-card cue-stage-card"}" data-muse-uuid="${escapeHtml(acc.uuid)}">
         ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">${tHtml("Muse 原生协议账号")}</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="${tHtml("关闭")}">✕</button></div>` : ""}
@@ -8238,31 +8435,46 @@ function renderNativeDirectStageCard(
           ${authBadge}
         </div>
         <div class="muse-bigsur-guide">
-          <div class="muse-bigsur-tip-title">Login Cepat Muse Khusus MacBook Pro 2013 (macOS Big Sur)</div>
+          <div class="muse-bigsur-tip-title">⚡ Login Otomatis 1-Klik via ${escapeHtml(browserLabel)} (Anti-Macet Big Sur)</div>
           <div class="muse-bigsur-steps">
-            <div><strong>1.</strong> Klik tombol <strong>Buka muse.ai di Chrome / Browser Modern</strong> di bawah (jangan pakai Safari 14 / WebView bawaan Big Sur karena tombol <em>Continue</em> sering abu-abu / macet).</div>
-            <div><strong>2.</strong> Login akun Muse Anda di Chrome/Firefox, lalu salin Cookie lewat ekstensi <strong>Cookie-Editor → Export JSON</strong> (atau tekan <code>Cmd+Option+I</code> → Network → klik kanan request muse.ai → <strong>Copy as cURL</strong>).</div>
-            <div><strong>3.</strong> Kembali ke sini lalu klik <strong>Tempel dari Clipboard &amp; Verifikasi ⚡</strong> — akun Muse langsung aktif &amp; siap chat/generate video tanpa macet!</div>
+            <div><strong>1.</strong> Klik tombol <strong>Login Otomatis via ${escapeHtml(browserLabel)}</strong> di bawah — profil terpisah, <strong>Proxy/VPN</strong>, &amp; <strong>Timezone</strong> akun otomatis ikut!</div>
+            <div><strong>2.</strong> Ketik email &amp; login seperti biasa (tombol <em>Continue</em> lancar 100% tanpa macet Safari 14).</div>
+            <div><strong>3.</strong> Begitu masuk dashboard Muse, sesi otomatis tertangkap &amp; jendela login tertutup sendiri — langsung siap Chat, Generate Video, Preview, Revisi &amp; Grup Tim!</div>
+          </div>
+        </div>
+        <div class="chromium-env-grid">
+          <div class="chromium-env-pill">
+            <span class="chromium-env-k">Browser</span>
+            <strong class="chromium-env-v">${escapeHtml(state.detectedChromiumBrowser || "Belum Terdeteksi")}</strong>
+          </div>
+          <div class="chromium-env-pill">
+            <span class="chromium-env-k">Proxy / VPN</span>
+            <strong class="chromium-env-v" title="${escapeHtml(proxySummary)}">${escapeHtml(proxySummary)}</strong>
+          </div>
+          <div class="chromium-env-pill">
+            <span class="chromium-env-k">Timezone</span>
+            <strong class="chromium-env-v">${escapeHtml(tzLabel)}</strong>
           </div>
         </div>
         <div class="cue-stage-actions">
-          <button id="muse-open-browser-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>1. Buka muse.ai di Chrome / Browser Modern</button>
-          <button id="muse-paste-verify-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : "2. Tempel dari Clipboard & Verifikasi ⚡"}</button>
+          <button id="muse-chromium-login-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>⚡ Login Otomatis via ${escapeHtml(browserLabel)} (Proxy &amp; Timezone Ikut)</button>
         </div>
-        <div class="cue-token-box">
-          <div class="cue-token-head">
-            <span>${tHtml("粘贴 Muse Cookie（支持 Cookie-Editor JSON / Copy as cURL / Cookie Header）")}</span>
+        <details class="muse-manual-fallback">
+          <summary>Opsi Manual: Tempel Cookie / Copy as cURL (jika tanpa Chrome/Brave)</summary>
+          <div class="cue-token-box" style="margin-top: 8px;">
+            <div class="cue-stage-actions" style="margin-bottom: 8px;">
+              <button id="muse-open-browser-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>Buka muse.ai di Browser</button>
+              <button id="muse-paste-verify-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : "Tempel Clipboard & Verifikasi ⚡"}</button>
+            </div>
+            <textarea id="muse-cookie-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml("粘贴 Cookie-Editor 导出的 JSON、DevTools 的 Copy as cURL，或完整 Cookie Header（需包含 HttpOnly 会话 Cookie）…")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(museCookieDraft)}</textarea>
+            <div class="cue-stage-actions">
+              <button id="muse-import-cookie-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("验证并进入原生对话")}</button>
+            </div>
           </div>
-          <textarea id="muse-cookie-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml("粘贴 Cookie-Editor 导出的 JSON、DevTools 的 Copy as cURL，或完整 Cookie Header（需包含 HttpOnly 会话 Cookie）…")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(museCookieDraft)}</textarea>
-          <div class="cue-stage-actions">
-            <button id="muse-import-cookie-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("验证并进入原生对话")}</button>
-          </div>
-        </div>
-        <div class="cue-meta-rows">
-          ${effectiveProxy ? `<div class="modal-hint">${tHtml("协议代理：")}<code>${escapeHtml(effectiveProxy)}</code></div>` : ""}
-        </div>
+        </details>
         ${cueStageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
         <div class="cue-stage-danger-row" style="gap: 14px;">
+          <button class="mini-link-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" type="button">⚙ Edit Proxy / Timezone</button>
           <button id="muse-try-webview-btn" class="mini-link-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("仍要尝试网页端模式")}</button>
           <button class="mini-link-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("移除该账号")}</button>
         </div>
@@ -8471,6 +8683,19 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
           ${renderNativeDirectStageCard(state, provider, activeAcc!, false)}
         </main>
       `;
+    }
+  }
+
+  if (state.activeAccount) {
+    const activeAny = state.accounts.find(
+      (a) =>
+        a.providerId === state.activeAccount?.providerId &&
+        a.uuid === state.activeAccount?.uuid
+    );
+    if (activeAny && usesChromiumWorkspaceStage(state, activeAny)) {
+      const activeProv =
+        state.providers.find((p) => p.id === activeAny.providerId) ?? provider;
+      return renderChromiumWorkspaceStageCard(state, activeProv, activeAny);
     }
   }
 
@@ -11663,6 +11888,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       isolateSameProxyKeepAlive: Boolean(state.settings.isolateSameProxyKeepAlive),
       silentSyncIntervalMins: state.settings.silentSyncIntervalMins ?? 15,
       enableProtocolTransport: state.settings.enableProtocolTransport ?? true,
+      useChromiumBrowser: isChromiumBrowserDefault(state),
       uiZoomPercent: clampUiZoomPercent(state.settings.uiZoomPercent),
       replyNotificationEnabled: state.settings.replyNotificationEnabled ?? true,
       replySoundEnabled: state.settings.replySoundEnabled ?? true,
@@ -13697,6 +13923,22 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
+    document.querySelector("#muse-chromium-login-btn")?.addEventListener("click", () => {
+      void runCueStageAction(async () => {
+        snapshot = await invoke<ManagerSnapshot>("start_muse_chromium_login", {
+          uuid: activeCueUuid,
+        });
+      });
+    });
+
+    document.querySelector("#muse-chromium-cancel-btn")?.addEventListener("click", () => {
+      void runCueStageAction(async () => {
+        snapshot = await invoke<ManagerSnapshot>("cancel_muse_chromium_login", {
+          uuid: activeCueUuid,
+        });
+      });
+    });
+
     document.querySelector("#muse-open-browser-btn")?.addEventListener("click", () => {
       void callCommand("open_official_site", { providerId: "muse" });
     });
@@ -14467,6 +14709,78 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (modal.kind === "settings") {
       modal.enableProtocolTransport = (ev.currentTarget as HTMLInputElement).checked;
     }
+  });
+  document.querySelector<HTMLInputElement>("#modal-use-chromium-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.useChromiumBrowser = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-open-chromium-provider][data-open-chromium-uuid]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const pid = btn.dataset.openChromiumProvider;
+      const uid = btn.dataset.openChromiumUuid;
+      if (!pid || !uid || cueStageBusy) return;
+      cueStageBusy = true;
+      cueStageError = "";
+      rerenderPreservingScroll();
+      void (async () => {
+        try {
+          snapshot = await invoke<ManagerSnapshot>("open_account_in_chromium", {
+            providerId: pid,
+            uuid: uid,
+          });
+          syncViewModeFromSnapshot(snapshot);
+        } catch (err) {
+          cueStageError = String(err);
+        } finally {
+          cueStageBusy = false;
+          rerenderPreservingScroll();
+        }
+      })();
+    });
+  });
+
+  document.querySelector<HTMLButtonElement>("#chromium-fallback-webview-btn")?.addEventListener("click", (ev) => {
+    const btn = ev.currentTarget as HTMLButtonElement;
+    const pid = btn.dataset.providerId;
+    const uid = btn.dataset.uuid;
+    if (!snapshot || cueStageBusy) return;
+    const cur = snapshot;
+    cueStageBusy = true;
+    cueStageError = "";
+    rerenderPreservingScroll();
+    void (async () => {
+      try {
+        const ok = await callCommand("update_app_settings", {
+          minimizeToTray: cur.settings.minimizeToTray,
+          globalShortcut: cur.settings.globalShortcut,
+          autoApprove: cur.settings.autoApprove,
+          isolateSameProxyKeepAlive: cur.settings.isolateSameProxyKeepAlive,
+          silentSyncIntervalMins: cur.settings.silentSyncIntervalMins,
+          enableProtocolTransport: cur.settings.enableProtocolTransport ?? true,
+          useChromiumBrowser: false,
+          uiZoomPercent: clampUiZoomPercent(cur.settings.uiZoomPercent),
+          replyNotificationEnabled: cur.settings.replyNotificationEnabled ?? true,
+          replySoundEnabled: cur.settings.replySoundEnabled ?? true,
+          replySoundPreset: resolveReplySoundPreset(cur.settings.replySoundPreset).id,
+          replySoundVolume: cur.settings.replySoundVolume ?? 85,
+          replySoundCustomName: cur.settings.replySoundCustomName ?? null,
+          replySoundCustomDataUrl: cur.settings.replySoundCustomDataUrl ?? null,
+          clearReplySoundCustom: false,
+          notifyOnlyWhenBackground: Boolean(cur.settings.notifyOnlyWhenBackground),
+        });
+        if (ok && pid && uid) {
+          await callCommand("switch_account", { providerId: pid, uuid: uid });
+        }
+      } catch (err) {
+        cueStageError = String(err);
+      } finally {
+        cueStageBusy = false;
+        rerenderPreservingScroll();
+      }
+    })();
   });
   document.querySelector<HTMLInputElement>("#modal-reply-notification-checkbox")?.addEventListener("change", (ev) => {
     if (modal.kind === "settings") {
@@ -15407,6 +15721,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           isolateSameProxyKeepAlive: currentModal.isolateSameProxyKeepAlive,
           silentSyncIntervalMins: currentModal.silentSyncIntervalMins,
           enableProtocolTransport: currentModal.enableProtocolTransport,
+          useChromiumBrowser: currentModal.useChromiumBrowser,
           uiZoomPercent: currentModal.uiZoomPercent,
           replyNotificationEnabled: currentModal.replyNotificationEnabled,
           replySoundEnabled: currentModal.replySoundEnabled,
@@ -15639,12 +15954,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         viewMode = "provider";
         clearUnreadForTarget(unreadKeyForAccount(providerId, uuid));
         const ok = await callCommand("switch_account", { providerId, uuid });
-        if (ok && isMobilePlatform(state.platform)) {
+        if (ok) {
           const refreshed = snapshot?.accounts.find(
             (a) => a.providerId === providerId && a.uuid === uuid
           );
-          if (usesNativeDirectStage(refreshed)) {
-            await setModal({ kind: "cue-auth", providerId, uuid });
+          if (isMobilePlatform(state.platform)) {
+            if (usesNativeDirectStage(refreshed)) {
+              await setModal({ kind: "cue-auth", providerId, uuid });
+            }
+          } else if (refreshed && usesChromiumWorkspaceStage(snapshot, refreshed)) {
+            await callCommand("open_account_in_chromium", { providerId, uuid });
           }
         }
       },
